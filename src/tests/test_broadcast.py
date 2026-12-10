@@ -35,6 +35,31 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(bar.status.text(), "NEWS DESK")
         bar.close()
 
+    def test_pinned_headline_freshness_expires_without_rotation(self):
+        story = {"title": "Pinned fixture", "source": "Fixture publisher",
+                 "published": "2026-12-10T19:00:00Z"}
+        boundary = datetime(2026, 12, 10, 20, 0, tzinfo=timezone.utc)
+        expired = datetime(2026, 12, 10, 20, 0, 1, tzinfo=timezone.utc)
+        bar = LowerThird(animate=False)
+        try:
+            bar.set_story(story, "General", boundary)
+            self.assertEqual(bar.status.text(), "RECENTLY PUBLISHED")
+            with patch("ui.lower_third.datetime", wraps=datetime) as clock:
+                clock.now.return_value = expired
+                self.assertTrue(bar._freshness_timer.isActive())
+                bar._freshness_timer.timeout.emit()
+                self.assertEqual(bar.status.text(), "FEATURED HEADLINE")
+                self.assertEqual(bar.headline.toolTip(), "Pinned fixture")
+                self.assertIn("Fixture publisher", bar.metadata.toolTip())
+                bar.set_story(dict(story, retained=True), "General")
+                bar._freshness_timer.timeout.emit()
+                self.assertEqual(bar.status.text(), "RETAINED FEED")
+                bar.set_story(None)
+                bar._freshness_timer.timeout.emit()
+                self.assertEqual(bar.status.text(), "NEWS DESK")
+        finally:
+            bar.close()
+
     def test_source_and_dedup(self):
         entries = [{"title": "<b>A</b>", "link": "https://example.test/a", "summary": "<p>Summary</p>"},
                    {"title": "duplicate", "link": "https://example.test/a"}]
