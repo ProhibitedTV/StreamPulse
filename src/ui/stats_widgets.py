@@ -1,30 +1,10 @@
-"""
-stats_widgets.py
-
-This module provides widgets for displaying real-time global statistics such as U.S. National Debt, 
-Global CO2 Emissions, and a live world clock. These widgets are designed to integrate with the PyQt5 
-interface and update dynamically through API calls.
-
-Key Features:
-- Fetches U.S. National Debt data from the U.S. Treasury API and displays it in a formatted label.
-- Fetches global CO2 emissions data from the World Bank API and displays it in a formatted label.
-- Provides a live world clock that updates every second for multiple cities and time zones.
-- Implements retries and error handling to ensure robustness when fetching data from APIs.
-- Utilizes background threads to fetch data asynchronously, avoiding blocking the UI.
-
-Functions:
-- fetch_with_retries: Fetches data from a given URL with retry logic for robustness.
-- fetch_us_debt: Retrieves the U.S. National Debt from the Treasury API.
-- fetch_global_co2_emissions: Retrieves global CO2 emissions from the World Bank API.
-- create_global_stats_widget: Creates and returns a PyQt5 widget to display global stats.
-- create_world_clock_widget: Creates and returns a PyQt5 widget to display a live world clock.
-"""
-
+"""Qt-thread-safe source statistics and world-clock widgets."""
 import logging
+import math
 import requests
 from datetime import datetime
 from PyQt5.QtWidgets import QLabel, QVBoxLayout, QWidget
-from PyQt5.QtCore import QTimer
+from PyQt5.QtCore import QTimer, Qt
 from pytz import timezone
 import pytz
 from utils.threading import run_in_thread
@@ -106,140 +86,144 @@ def fetch_global_co2_emissions():
         logging.info("Fetching global CO2 emissions data...")
         data = fetch_with_retries(CO2_EMISSIONS_URL)
 
-        if data and len(data) > 1 and 'value' in data[1][0]:
-            co2 = data[1][0]['value']
-            co2_formatted = f"{co2:,} kt CO2" if co2 is not None else "Data Unavailable"
-            logging.info(f"Fetched Global CO2 Emissions: {co2_formatted}")
-            return co2_formatted
-        else:
-            logging.error("CO2 emissions data unavailable in the response or malformed.")
-            return "Data Unavailable"
+        if isinstance(data, list) and len(data) > 1 and isinstance(data[1], list):
+            records = []
+            for row in data[1]:
+                if not isinstance(row, dict):
+                    continue
+                value, year = row.get("value"), row.get("date")
+                if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                        and math.isfinite(value) and value >= 0
+                        and isinstance(year, str) and len(year) == 4 and year.isdigit()):
+                    records.append((year, value))
+            if records:
+                year, value = max(records, key=lambda record: record[0])
+                return f"{value:,} kt CO2 (As of {year})"
+        return "Data Unavailable"
     except Exception as e:
         logging.error(f"Error processing global CO2 emissions: {e}")
         return "Data Unavailable"
 
+class GlobalStatsWidget(QWidget):
+    """Workers fetch values only; GUI timers own all label updates."""
+
+    def __init__(self):
+        super().__init__()
+        self.setStyleSheet("background-color: rgba(0, 0, 0, 150); border-radius: 10px; padding: 10px;")
+        layout = QVBoxLayout(self)
+        heading = QLabel("Global Stats", self)
+        heading.setStyleSheet("font-size: 18px; font-weight: bold; color: white;")
+        layout.addWidget(heading)
+        self._sources = {
+            "US National Debt": fetch_us_debt,
+            "Global CO2 Emissions": fetch_global_co2_emissions,
+        }
+        self.labels = {}
+        self._pending = {}
+        self._last_good = {}
+        for name in self._sources:
+            label = QLabel(f"{name}: Fetching...", self)
+            label.setTextFormat(Qt.PlainText)
+            label.setStyleSheet("font-size: 14px; color: #b0b0b0;")
+            self.labels[name] = label
+            layout.addWidget(label)
+        self.refresh_timer = QTimer(self)
+        self.refresh_timer.setInterval(60000)
+        self.refresh_timer.timeout.connect(self.request_refresh)
+        self.poll_timer = QTimer(self)
+        self.poll_timer.setInterval(200)
+        self.poll_timer.timeout.connect(self.poll_results)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.poll_results()
+        self.request_refresh()
+        self.refresh_timer.start()
+        self.poll_timer.start()
+
+    def hideEvent(self, event):
+        self.refresh_timer.stop()
+        self.poll_timer.stop()
+        for name, future in list(self._pending.items()):
+            if future.cancel():
+                self._pending.pop(name)
+        # Running requests can finish without referencing any Qt object.
+        super().hideEvent(event)
+
+    def request_refresh(self):
+        for name, fetch in self._sources.items():
+            if name in self._pending:
+                continue
+            future = run_in_thread(fetch)
+            if future is None:
+                self._display_result(name, "Data Unavailable")
+            else:
+                self._pending[name] = future
+
+    def poll_results(self):
+        for name, future in list(self._pending.items()):
+            if not future.done():
+                continue
+            del self._pending[name]
+            try:
+                result = future.result()
+            except Exception:
+                logging.exception("Global statistic refresh failed: %s", name)
+                result = "Data Unavailable"
+            self._display_result(name, result)
+
+    def _display_result(self, name, value):
+        if isinstance(value, str) and value.strip() and value != "Data Unavailable":
+            self._last_good[name] = value
+            text = value
+        elif name in self._last_good:
+            text = self._last_good[name] + " / RETAINED"
+        else:
+            text = "Data Unavailable"
+        self.labels[name].setText(f"{name}: {text}")
+
+
 def create_global_stats_widget():
-    """
-    Creates and sets up a global statistics widget containing real-time data for global statistics.
-    This widget includes information such as U.S. National Debt and Global CO2 Emissions.
+    return GlobalStatsWidget()
 
-    The widget displays two labels:
-    - U.S. National Debt: Fetched from an external API and updated every 60 seconds.
-    - Global CO2 Emissions: Fetched from an external API and updated every 60 seconds.
 
-    The data is fetched asynchronously, and the labels are updated dynamically with the latest information.
-    
-    Timers are used to ensure that the U.S. National Debt and Global CO2 Emissions values are regularly updated.
+class WorldClockWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setStyleSheet("background-color: rgba(0, 0, 0, 150); border-radius: 10px; padding: 10px;")
+        layout = QVBoxLayout(self)
+        heading = QLabel("World Clock", self)
+        heading.setStyleSheet("font-size: 18px; font-weight: bold; color: white;")
+        layout.addWidget(heading)
+        self._zones = {city: timezone(zone) for city, zone in {
+            "New York": "America/New_York", "London": "Europe/London",
+            "Tokyo": "Asia/Tokyo", "Sydney": "Australia/Sydney", "UTC": "UTC",
+        }.items()}
+        self.labels = {}
+        for city in self._zones:
+            label = QLabel(self)
+            label.setStyleSheet("font-size: 14px; color: #b0b0b0;")
+            self.labels[city] = label
+            layout.addWidget(label)
+        self.clock_timer = QTimer(self)
+        self.clock_timer.setInterval(1000)
+        self.clock_timer.timeout.connect(self.update_time)
+        self.update_time()
 
-    Returns:
-        QWidget: A widget containing the global statistics labels and their updates.
-    """
-    logging.info("Setting up global statistics widget...")
+    def update_time(self):
+        now = datetime.now(pytz.utc)
+        for city, zone in self._zones.items():
+            self.labels[city].setText(f"{city}: {now.astimezone(zone):%Y-%m-%d %H:%M:%S}")
 
-    global_stats_widget = QWidget()
-    layout = QVBoxLayout(global_stats_widget)
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.update_time()
+        self.clock_timer.start()
 
-    # Set semi-transparent background and padding
-    global_stats_widget.setStyleSheet("""
-        background-color: rgba(0, 0, 0, 150); /* Semi-transparent black */
-        border-radius: 10px;
-        padding: 10px;
-    """)
+    def hideEvent(self, event):
+        self.clock_timer.stop()
+        super().hideEvent(event)
 
-    # Add global stats label
-    global_stats_label = QLabel("Global Stats", global_stats_widget)
-    global_stats_label.setStyleSheet("font-size: 18px; font-weight: bold; color: white;")
-    layout.addWidget(global_stats_label)
-
-    # Add US National Debt label
-    us_debt_label = QLabel("US National Debt: Fetching...", global_stats_widget)
-    us_debt_label.setStyleSheet("font-size: 14px; color: #b0b0b0;")
-    layout.addWidget(us_debt_label)
-
-    # Add Global CO2 Emissions label
-    co2_emission_label = QLabel("Global CO2 Emissions: Fetching...", global_stats_widget)
-    co2_emission_label.setStyleSheet("font-size: 14px; color: #b0b0b0;")
-    layout.addWidget(co2_emission_label)
-
-    def update_us_debt():
-        """Updates the U.S. National Debt label with fetched data."""
-        us_debt = fetch_us_debt()
-        us_debt_label.setText(f"US National Debt: {us_debt}")
-
-    def update_global_co2_emissions():
-        """Updates the Global CO2 Emissions label with fetched data."""
-        global_emission = fetch_global_co2_emissions()
-        co2_emission_label.setText(f"Global CO2 Emissions: {global_emission}")
-
-    # Fetch data in background threads
-    run_in_thread(update_us_debt)
-    run_in_thread(update_global_co2_emissions)
-
-    # Set up recurring updates every 60 seconds using QTimer
-    debt_timer = QTimer()
-    debt_timer.timeout.connect(lambda: run_in_thread(update_us_debt))
-    debt_timer.start(60000)  # Update every 60 seconds
-
-    co2_timer = QTimer()
-    co2_timer.timeout.connect(lambda: run_in_thread(update_global_co2_emissions))
-    co2_timer.start(60000)  # Update every 60 seconds
-
-    return global_stats_widget
 
 def create_world_clock_widget():
-    """
-    Creates and returns a widget displaying a live world clock with updates every second.
-
-    Returns:
-        QWidget: The world clock widget.
-    """
-    logging.info("Setting up world clock widget...")
-
-    world_clock_widget = QWidget()
-    layout = QVBoxLayout(world_clock_widget)
-
-    # Set semi-transparent background and padding
-    world_clock_widget.setStyleSheet("""
-        background-color: rgba(0, 0, 0, 150); /* Semi-transparent black */
-        border-radius: 10px;
-        padding: 10px;
-    """)
-
-    # Define cities and time zones
-    cities = {
-        "New York": "America/New_York",
-        "London": "Europe/London",
-        "Tokyo": "Asia/Tokyo",
-        "Sydney": "Australia/Sydney",
-        "UTC": "UTC"
-    }
-
-    # Add world clock label
-    clock_label = QLabel("World Clock", world_clock_widget)
-    clock_label.setStyleSheet("font-size: 18px; font-weight: bold; color: white;")
-    layout.addWidget(clock_label)
-
-    # Create labels for each city
-    time_labels = {}
-
-    for city, tz in cities.items():
-        city_label = QLabel(f"{city}: Fetching...", world_clock_widget)
-        city_label.setStyleSheet("font-size: 14px; color: #b0b0b0;")
-        layout.addWidget(city_label)
-        time_labels[city] = city_label
-
-    def update_time():
-        """Updates the time for each city."""
-        now_utc = datetime.now(pytz.utc)
-        for city, tz in cities.items():
-            local_time = now_utc.astimezone(timezone(tz))
-            time_string = local_time.strftime('%Y-%m-%d %H:%M:%S')
-            time_labels[city].setText(f"{city}: {time_string}")
-
-        # Refresh the time every second
-        QTimer.singleShot(1000, update_time)
-
-    # Start the clock updates
-    update_time()
-
-    return world_clock_widget
+    return WorldClockWidget()
