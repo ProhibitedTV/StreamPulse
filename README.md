@@ -189,3 +189,8 @@ StreamPulse is open-source software, licensed under the MIT License. This means 
 ## Continuous operation
 
 RSS feeds refresh every five minutes and market snapshots every fifteen minutes by default. Set `STREAMPULSE_RSS_REFRESH_SECONDS` or `STREAMPULSE_MARKET_REFRESH_SECONDS` to change these intervals (30–86400 seconds). Set `STREAMPULSE_AUTO_REFRESH=0` to disable automatic refresh. Failed RSS sources retain their last received headlines, labeled as retained when cards rotate. Unavailable market quotes show N/A and may be delayed. New headlines are prioritized at the next card rotation.
+
+
+### Featured headline lower third
+
+The news desk features an attributed headline during AI analysis and narration, and updates the featured category during ordinary card rotation when narration is idle. The lower third labels stories as recently published only when a timezone-aware source timestamp is within the previous hour; this does not establish breaking-news significance. Retained feed content is explicitly marked. Set `STREAMPULSE_REDUCED_MOTION=1` to disable the short fade transition. The existing `STREAMPULSE_BRAND` variable sets the channel title.
