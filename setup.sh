@@ -1,5 +1,7 @@
 #!/bin/bash
 
+cd -- "$(dirname -- "$0")" || exit 1
+
 # Function to display error messages
 error_exit() {
     echo "$1" 1>&2
@@ -10,6 +12,8 @@ error_exit() {
 if ! command -v python3 &> /dev/null; then
     error_exit "Python 3 is not installed. Please install Python 3 to continue."
 fi
+
+python3 -c 'import sys; sys.exit(not ((3, 11) <= sys.version_info[:2] <= (3, 12)))' || error_exit "Use Python 3.11 or 3.12."
 
 # Check if virtual environment exists, if not, create it
 if [ ! -d "venv" ]; then
