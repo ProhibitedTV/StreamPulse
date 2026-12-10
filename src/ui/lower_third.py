@@ -2,7 +2,7 @@
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
-from PyQt5.QtCore import Qt, QPropertyAnimation, QEasingCurve
+from PyQt5.QtCore import Qt, QPropertyAnimation, QEasingCurve, QTimer
 from PyQt5.QtGui import QFontMetrics
 from PyQt5.QtWidgets import QFrame, QLabel, QHBoxLayout, QVBoxLayout, QGraphicsOpacityEffect, QSizePolicy
 
@@ -75,7 +75,14 @@ class LowerThird(QFrame):
         self._transition = QPropertyAnimation(self._opacity, b"opacity", self)
         self._transition.setDuration(280)
         self._transition.setEasingCurve(QEasingCurve.OutCubic)
+        self._story = None
+        self._category = ""
         self.set_story(None)
+        # Freshness must expire even while a headline is pinned for narration.
+        self._freshness_timer = QTimer(self)
+        self._freshness_timer.setInterval(1000)
+        self._freshness_timer.timeout.connect(self.refresh_status)
+        self._freshness_timer.start()
 
     def _fit_text(self):
         for label, text in ((self.headline, self._headline_text), (self.metadata, self._metadata_text)):
@@ -87,8 +94,14 @@ class LowerThird(QFrame):
         super().resizeEvent(event)
         self._fit_text()
 
+    def refresh_status(self):
+        """Re-evaluate time-sensitive status without changing the selected story."""
+        self.set_story(self._story, self._category)
+
     def set_story(self, story, category="", now=None):
-        status = headline_status(story, now)
+        self._story = dict(story) if story else None
+        self._category = category
+        status = headline_status(self._story, now)
         story = story or {}
         title = plain(story.get("title")) or "Awaiting attributed headlines"
         source = plain(story.get("source")) or "Source unavailable"
