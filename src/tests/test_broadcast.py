@@ -39,7 +39,8 @@ class BroadcastTests(unittest.TestCase):
                         {"title": f"{category}: sample headline {i+1}", "id": f"{category}-{i}",
                          "description": "Illustrative fixture text for an offline rendering test. Not real news.",
                          "published": "Fixture date"} for i in range(2)]}}] for category in categories}
-            with patch.object(gui, "create_global_stats_widget", side_effect=lambda: QLabel("Global statistics / fixture")), \
+            with patch.dict(os.environ, {"STREAMPULSE_AUTO_REFRESH": "0"}), \
+                 patch.object(gui, "create_global_stats_widget", side_effect=lambda: QLabel("Global statistics / fixture")), \
                  patch.object(gui, "create_world_clock_widget", side_effect=lambda: QLabel("World clock / fixture")), \
                  patch.object(gui.MainWindow, "start_right_rotation"), \
                  patch.object(story_display, "fetch_image_for_story", AsyncMock(return_value=None)):
@@ -57,6 +58,19 @@ class BroadcastTests(unittest.TestCase):
                 self.assertEqual(window.news_grid_layout.count(), 6)
                 self.assertEqual(window.current_story_index["General"], 1)
                 self.assertIn("Fixture News", new.findChild(QLabel, "storySource").text())
+                updated = dict(feeds)
+                updated["General"] = [{"url": "https://example.test/rss",
+                    "feed": {"feed": {"title": "Fixture News"}, "entries": [
+                        {"title": "New headline", "id": "new-id"}]}}]
+                with patch.object(gui.fetchers, "initialize_feeds", AsyncMock(return_value=updated)):
+                    await window.refresh_news()
+                card, stories, progress = window.story_widgets["General"]
+                await window.update_story_card("General", card, stories, progress)
+                self.assertEqual(window.story_widgets["General"][1][0]["title"], "New headline")
+                with patch.object(gui.fetchers, "refresh_stock_quotes",
+                                  AsyncMock(return_value={"AAPL": "130.00", "BAD": None})):
+                    await window.refresh_market()
+                self.assertIn("130.00", window.stock_ticker.findChild(StockTicker).ticker_text)
                 self.app.processEvents()
                 if os.getenv("STREAMPULSE_CAPTURE"):
                     path = Path(os.environ["STREAMPULSE_CAPTURE"])

@@ -64,7 +64,7 @@ def create_stock_ticker_widget(stock_data):
     layout = QHBoxLayout(frame)
     layout.setContentsMargins(0, 0, 0, 0)
     layout.setSpacing(8)
-    label = QLabel("  MARKET SNAPSHOT  ")
+    label = QLabel("  MARKET SNAPSHOT / MAY BE DELAYED  ")
     label.setStyleSheet("color: #08111f; background: #6dd9e8; font-size: 15px; font-weight: bold;")
     label.setAlignment(Qt.AlignCenter)
     label.setFixedHeight(40)

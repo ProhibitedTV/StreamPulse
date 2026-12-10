@@ -337,44 +337,52 @@ def load_feeds_from_file():
         return []
 
 async def initialize_feeds():
-    """
-    Asynchronously initializes the RSS feeds by loading them from the file and fetching their content.
-    Ensures the returned data is in the expected format using `feedparser`.
-    Returns a dictionary of categories with valid feed entries for each.
-    """
-    file_path = os.path.join(os.path.dirname(__file__), '../ui/rss_feeds.json')
+    """Fetch configured sources with bounded concurrency and explicit failures."""
+    file_path = os.path.join(os.path.dirname(__file__), "../ui/rss_feeds.json")
     try:
-        with open(file_path, 'r') as file:
-            feed_data = json.load(file)
-    except Exception as e:
-        logging.error(f"Error loading feeds from {file_path}: {e}")
+        with open(file_path, encoding="utf-8") as file:
+            config = json.load(file)
+        if not isinstance(config, dict):
+            raise ValueError("Expected category mapping")
+    except (OSError, ValueError):
+        logging.exception("RSS configuration unavailable")
         return {}
 
-    logging.info(f"Loaded categories and feed URLs from file.")
-    
-    feeds_data = {}
+    semaphore = asyncio.Semaphore(6)
 
-    # Iterate over categories and their URLs
-    for category, urls in feed_data.items():
-        feeds_data[category] = []
-        for url in urls:
+    async def load(url):
+        async with semaphore:
             try:
-                logging.info(f"Fetching feed from URL: {url}")
-                feed_content = await fetch_rss_feed(url)
-                
-                if feed_content and 'entries' in feed_content and len(feed_content['entries']) > 0:
-                    feeds_data[category].append({
-                        'url': url,
-                        'feed': feed_content
-                    })
-                else:
-                    logging.warning(f"Invalid or empty feed for {url}")
+                feed = await asyncio.wait_for(fetch_rss_feed(url), timeout=25)
+                if feed and feed.get("entries"):
+                    return {"url": url, "feed": feed}
+            except Exception:
+                logging.warning("Feed unavailable: %s", url)
+            return {"url": url, "feed": {"entries": []}}
 
-            except FeedError as e:
-                logging.error(f"Feed error for {url}: {e}")
-                feeds_data[category].append({'url': url, 'feed': {'entries': []}})
-            except Exception as e:
-                logging.error(f"Unexpected error fetching feed from {url}: {e}")
-                feeds_data[category].append({'url': url, 'feed': {'entries': []}})
+    result = {}
+    jobs = []
+    for category, urls in config.items():
+        if isinstance(urls, list):
+            result[category] = []
+            jobs.extend((category, url) for url in urls
+                        if isinstance(url, str) and url.startswith(("https://", "http://")))
+    values = await asyncio.gather(*(load(url) for _, url in jobs))
+    for (category, _), value in zip(jobs, values):
+        result[category].append(value)
+    return result
 
-    return feeds_data
+
+async def refresh_stock_quotes(symbols):
+    """Bound parallel requests; return unavailable rather than inventing prices."""
+    semaphore = asyncio.Semaphore(4)
+
+    async def load(symbol):
+        async with semaphore:
+            try:
+                return await asyncio.wait_for(fetch_stock_price(symbol), timeout=25)
+            except Exception:
+                return None
+
+    values = await asyncio.gather(*(load(symbol) for symbol in symbols))
+    return dict(zip(symbols, values))
