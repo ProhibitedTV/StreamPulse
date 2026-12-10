@@ -71,3 +71,50 @@ class QwenContractTests(unittest.TestCase):
             tts_engine.process_tts_queue()
             play.assert_called_once()
             init.assert_not_called()
+
+    def test_outage_cooldown_and_recovery(self):
+        audio = fixture_wav()
+        with patch.dict(os.environ, {"STREAMPULSE_TTS_BACKEND": "qwen",
+                                     "STREAMPULSE_QWEN_FALLBACK": "1"}), \
+             patch.object(tts_engine, "monotonic", side_effect=[100, 110, 130]), \
+             patch.object(qwen_voice, "synthesize", side_effect=[RuntimeError("offline"), audio, audio]) as synth, \
+             patch.object(qwen_voice, "play_wav") as play, \
+             patch.object(tts_engine.pyttsx3, "init") as init:
+            for text in ("First failure", "During cooldown", "Recovered", "Next story", None):
+                tts_engine.tts_queue.put(text)
+            tts_engine.process_tts_queue()
+            self.assertEqual([call.args[0] for call in synth.call_args_list],
+                             ["First failure", "Recovered", "Next story"])
+            self.assertEqual([call.args[0] for call in init.return_value.say.call_args_list],
+                             ["First failure", "During cooldown"])
+            self.assertEqual(play.call_count, 2)
+            self.assertFalse(tts_engine.tts_is_speaking())
+
+    def test_outage_mute_respects_cooldown(self):
+        with patch.dict(os.environ, {"STREAMPULSE_TTS_BACKEND": "qwen",
+                                     "STREAMPULSE_QWEN_FALLBACK": "0"}), \
+             patch.object(tts_engine, "monotonic", side_effect=[100, 110]), \
+             patch.object(qwen_voice, "synthesize", side_effect=RuntimeError("offline")) as synth, \
+             patch.object(qwen_voice, "play_wav") as play, \
+             patch.object(tts_engine.pyttsx3, "init") as init:
+            for text in ("First failure", "During cooldown", None):
+                tts_engine.tts_queue.put(text)
+            tts_engine.process_tts_queue()
+            synth.assert_called_once_with("First failure")
+            play.assert_not_called()
+            init.assert_not_called()
+            self.assertFalse(tts_engine.tts_is_speaking())
+
+    def test_playback_error_never_repeats_utterance(self):
+        with patch.dict(os.environ, {"STREAMPULSE_TTS_BACKEND": "qwen",
+                                     "STREAMPULSE_QWEN_FALLBACK": "1"}), \
+             patch.object(qwen_voice, "synthesize", return_value=fixture_wav()) as synth, \
+             patch.object(qwen_voice, "play_wav", side_effect=[RuntimeError("device error"), None]) as play, \
+             patch.object(tts_engine.pyttsx3, "init") as init:
+            for text in ("Playback failed", "Next story", None):
+                tts_engine.tts_queue.put(text)
+            tts_engine.process_tts_queue()
+            self.assertEqual(synth.call_count, 2)
+            self.assertEqual(play.call_count, 2)
+            init.assert_not_called()
+            self.assertFalse(tts_engine.tts_is_speaking())
