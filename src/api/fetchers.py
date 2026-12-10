@@ -32,6 +32,7 @@ Exception Handling:
 """
 
 import os
+import asyncio
 import io
 import logging
 import ssl
@@ -49,8 +50,9 @@ import hashlib
 
 # Constants
 RSS_FETCH_TIMEOUT = 15  # 15 seconds timeout for RSS fetching
-DEFAULT_IMAGE_PATH = "../../images/default.png"  # Default fallback image path
-CACHE_DIR = "../../cache/images"  # Directory for caching images
+PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+DEFAULT_IMAGE_PATH = os.path.join(PROJECT_ROOT, "images", "default.png")
+CACHE_DIR = os.environ.get("STREAMPULSE_CACHE_DIR", os.path.join(PROJECT_ROOT, "cache", "images"))
 STOCKS = [
     # Technology
     "AAPL", "GOOGL", "MSFT", "AMZN", "META", "TSLA", "NFLX", "NVDA", "AMD", "INTC",
@@ -82,7 +84,7 @@ STOCKS = [
 ]
 
 # Load environment variables
-API_KEY = os.getenv('ALPHA_VANTAGE_API_KEY')
+API_KEY = os.environ.get("ALPHA_VANTAGE_API_KEY", "").strip()
 
 # Global flag to track if Alpha Vantage has failed
 alpha_vantage_failed = False
@@ -167,7 +169,7 @@ async def fetch_rss_feed(feed_url):
         raise NetworkError(f"Failed to fetch feed from {feed_url}: {e}")
     except Exception as e:
         logging.error(f"Unexpected error fetching feed from {feed_url}: {e}")
-        return attempt_html_scraping(await response.text(), feed_url)
+        return {"entries": []}
 
 def attempt_html_scraping(content, feed_url):
     """
@@ -194,8 +196,7 @@ def cache_image_path(url):
     """
     Generates a hashed file path for caching images based on their URL.
     """
-    if not os.path.exists(CACHE_DIR):
-        os.makedirs(CACHE_DIR)
+    os.makedirs(CACHE_DIR, exist_ok=True)
 
     file_name = hashlib.md5(url.encode()).hexdigest() + ".png"
     return os.path.join(CACHE_DIR, file_name)
@@ -229,7 +230,7 @@ async def fetch_image(url, width, height, max_file_size=5 * 1024 * 1024):
                 image.verify()
                 image = Image.open(io.BytesIO(image_data))  # Reload after verification
 
-                image = image.resize((width, height), Image.LANCZOS)
+                image = image.resize((width, height), Image.Resampling.LANCZOS)
 
                 if image.mode in ('RGBA', 'LA') or (image.mode == 'P' and 'transparency' in image.info):
                     background = Image.new("RGB", (width, height), (255, 255, 255))
@@ -279,7 +280,7 @@ async def fetch_stock_price(symbol):
     global alpha_vantage_failed
 
     if alpha_vantage_failed or not API_KEY:
-        return fetch_from_yahoo_finance(symbol)
+        return await asyncio.to_thread(fetch_from_yahoo_finance, symbol)
 
     alpha_vantage_url = f"https://www.alphavantage.co/query?function=GLOBAL_QUOTE&symbol={symbol}&apikey={API_KEY}"
 
@@ -294,12 +295,12 @@ async def fetch_stock_price(symbol):
                 else:
                     logging.warning(f"No price data for {symbol}. Full response: {data}")
                     alpha_vantage_failed = True
-                    return fetch_from_yahoo_finance(symbol)
+                    return await asyncio.to_thread(fetch_from_yahoo_finance, symbol)
 
     except aiohttp.ClientError as e:
         logging.error(f"Network error fetching stock data from Alpha Vantage for {symbol}: {e}")
         alpha_vantage_failed = True
-        return fetch_from_yahoo_finance(symbol)
+        return await asyncio.to_thread(fetch_from_yahoo_finance, symbol)
 
 def fetch_from_yahoo_finance(symbol: str) -> str:
     """
@@ -307,7 +308,7 @@ def fetch_from_yahoo_finance(symbol: str) -> str:
     """
     try:
         ticker = yf.Ticker(symbol)
-        hist = ticker.history(period="1d")
+        hist = ticker.history(period="1d", timeout=RSS_FETCH_TIMEOUT)
         if hist.empty:
             logging.warning(f"No data returned for {symbol}. It may be an invalid symbol or the market is closed.")
             return {"error": f"Invalid data for {symbol}. Market may be closed or symbol is incorrect"}

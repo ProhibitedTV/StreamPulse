@@ -37,7 +37,7 @@ Both options are quick and simple, so choose the one that suits you best.
 
 ### What You’ll Need
 
-- **Python 3.7 or higher** (if not using Docker)
+- **Python 3.11 or 3.12** (if not using Docker)
 - **Docker** (for containerized deployment)
 - **Ollama**: Required for sentiment analysis. Make sure it's running locally. Check out [Ollama's official site](https://ollama.com/) for details.
 
@@ -47,19 +47,36 @@ Both options are quick and simple, so choose the one that suits you best.
 
 Docker makes it easy to run StreamPulse without needing to install any dependencies.
 
-### Steps:
+### Linux X11 desktop
 
-1. **Build the Docker Image**:
-   Navigate to the project folder in your terminal (or command prompt) and run:
-   ```bash
-   docker build -t stream-pulse .
-   ```
+StreamPulse is a Qt desktop application, not an HTTP service. The image requires
+a display server for visible rendering. For local Windows/macOS desktop use,
+prefer the native Python installation below.
 
-2. **Run the Application**:
-   Start the containerized version of StreamPulse by running:
-   ```bash
-   docker run -it stream-pulse
-   ```
+Build:
+
+```bash
+docker build -t stream-pulse .
+```
+
+On a Linux X11 session with a readable Xauthority file, run as your desktop
+user (no blanket X server access grants):
+
+```bash
+docker run --rm -it \
+  --user "$(id -u):$(id -g)" \
+  -e DISPLAY -e XAUTHORITY=/tmp/stream-xauth -e HOME=/tmp \
+  -e STREAMPULSE_CACHE_DIR=/tmp/streampulse-cache \
+  -v /tmp/.X11-unix:/tmp/.X11-unix:ro \
+  -v "${XAUTHORITY:-$HOME/.Xauthority}:/tmp/stream-xauth:ro" \
+  stream-pulse
+```
+
+This is intended for a trusted local container. It does not configure audio
+forwarding or OBS. Native installation is recommended for live narration.
+An offscreen smoke check is available in CI, but offscreen mode does not
+produce a visible broadcast window.
+
 
 ---
 
@@ -92,6 +109,8 @@ For those who prefer running StreamPulse directly on their machine, follow these
 ---
 
 ## Running the Application
+
+The setup scripts create a virtual environment and launch the app from the repository directory. The dependency list contains direct runtime requirements with compatible version ranges; it is not an exact lockfile. Optionally set `ALPHA_VANTAGE_API_KEY` in the environment for stock quotes. Without it, the app uses Yahoo Finance. Set `STREAMPULSE_CACHE_DIR` to override the image cache directory.
 
 Once set up (either with Docker or Python), the application will automatically start fetching and displaying news, stock prices, and stats. To customize which feeds are displayed, simply edit the configuration files in the `src/ui` folder.
 

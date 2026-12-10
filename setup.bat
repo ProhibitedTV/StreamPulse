@@ -1,9 +1,16 @@
 @echo off
+cd /d "%~dp0"
 
 :: Check if Python is installed
 python --version >nul 2>&1
 if errorlevel 1 (
     echo Python is not installed or not in the PATH. Please install Python before proceeding.
+    exit /b 1
+)
+
+python -c "import sys; sys.exit(not ((3, 11) <= sys.version_info[:2] <= (3, 12)))"
+if errorlevel 1 (
+    echo Use Python 3.11 or 3.12.
     exit /b 1
 )
 
