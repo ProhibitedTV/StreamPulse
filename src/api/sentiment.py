@@ -4,12 +4,45 @@ import json
 import logging
 import os
 import re
+from collections import OrderedDict
 
 import aiohttp
 from PyQt5.QtCore import QMetaObject, Q_ARG
 from api.tts_engine import add_to_tts_queue
 
-processed_story_ids = set()
+MAX_PROCESSED_STORIES = 10000
+MAX_ANALYSIS_CHARS = 16000
+
+
+class RecentStoryHistory:
+    """Bounded FIFO history of successfully analyzed stories (event-loop owned).
+
+    Evicted older stories become eligible again; duplicate checks do not extend
+    their lifetime. The independent in-flight set still prevents concurrent work.
+    """
+    def __init__(self, capacity=MAX_PROCESSED_STORIES):
+        if capacity < 1:
+            raise ValueError("Story history capacity must be positive")
+        self.capacity = capacity
+        self._items = OrderedDict()
+
+    def __contains__(self, story_id):
+        return story_id in self._items
+
+    def __len__(self):
+        return len(self._items)
+
+    def add(self, story_id):
+        if story_id not in self._items:
+            self._items[story_id] = None
+            if len(self._items) > self.capacity:
+                self._items.popitem(last=False)
+
+    def clear(self):
+        self._items.clear()
+
+
+processed_story_ids = RecentStoryHistory()
 _inflight = set()
 DEFAULT_PROMPT = (
     "Analyze the supplied news excerpt in two or three concise sentences. "
@@ -52,13 +85,21 @@ async def _read_result(response, stream):
     else:
         pieces = []
         done = False
+        size = 0
         async for line in response.content:
             if not line.strip():
                 continue
             payload = json.loads(line)
             if payload.get("error"):
                 raise ValueError("Ollama returned an error")
-            pieces.append(payload.get("response", ""))
+            piece = payload.get("response", "")
+            if not isinstance(piece, str):
+                raise ValueError("Invalid Ollama response chunk")
+            size += len(piece)
+            if size > MAX_ANALYSIS_CHARS:
+                raise ValueError("Ollama response exceeds analysis limit")
+            if piece:
+                pieces.append(piece)
             if payload.get("done"):
                 done = True
                 break
@@ -67,11 +108,13 @@ async def _read_result(response, stream):
         result = "".join(pieces)
     if not isinstance(result, str) or not result.strip():
         raise ValueError("Empty Ollama response")
+    if len(result) > MAX_ANALYSIS_CHARS:
+        raise ValueError("Ollama response exceeds analysis limit")
     return result.strip()
 
 
 async def analyze_text(text, root, label, story_id, model=None, prompt_template=None, stream=False):
-    """Analyze once per story; failures remain retryable and are never narrated."""
+    """Analyze once per retained story ID; failures remain retryable and silent."""
     if story_id in processed_story_ids or story_id in _inflight:
         return "already_processed"
     _inflight.add(story_id)
@@ -88,6 +131,7 @@ async def analyze_text(text, root, label, story_id, model=None, prompt_template=
             "model": selected,
             "prompt": (prompt_template or DEFAULT_PROMPT).format(text=clean_text_for_tts(text)[:12000]),
             "stream": stream,
+            "options": {"num_predict": 512},
         }
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90, connect=5)) as session:
             async with session.post(f"{_base_url()}/api/generate", json=data) as response:

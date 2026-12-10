@@ -28,6 +28,58 @@ class TestSentimentAnalysis(unittest.IsolatedAsyncioTestCase):
         self.root = MagicMock()
         self.label = MagicMock()
 
+    def test_processed_history_is_bounded(self):
+        history = sentiment.RecentStoryHistory(capacity=3)
+        for index in range(100):
+            history.add(("source", index))
+            self.assertLessEqual(len(history), 3)
+        self.assertNotIn(("source", 96), history)
+        self.assertIn(("source", 97), history)
+        history.add(("source", 97))
+        history.add(("source", 100))
+        self.assertNotIn(("source", 97), history)
+        self.assertIn(("source", 100), history)
+        history.clear()
+        self.assertEqual(len(history), 0)
+        with self.assertRaises(ValueError):
+            sentiment.RecentStoryHistory(capacity=0)
+
+    async def test_evicted_story_becomes_eligible_again(self):
+        client, _ = mock_http({"response": "Neutral."})
+        with patch.object(sentiment, "processed_story_ids", sentiment.RecentStoryHistory(2)), \
+             patch.object(sentiment, "list_models", AsyncMock(return_value=["local"])), \
+             patch.object(sentiment.aiohttp, "ClientSession", return_value=client), \
+             patch.object(sentiment, "update_ui"), \
+             patch.object(sentiment, "add_to_tts_queue", AsyncMock()) as speak:
+            for story_id in ("a", "b", "c"):
+                self.assertEqual(await sentiment.analyze_text("News", self.root, self.label, story_id), "Neutral.")
+            self.assertEqual(await sentiment.analyze_text("News", self.root, self.label, "c"), "already_processed")
+            self.assertEqual(await sentiment.analyze_text("News", self.root, self.label, "a"), "Neutral.")
+            self.assertEqual(speak.await_count, 4)
+            self.assertEqual(len(sentiment.processed_story_ids), 2)
+
+    async def test_oversized_analysis_is_retryable_and_silent(self):
+        client, _ = mock_http({"response": "x" * (sentiment.MAX_ANALYSIS_CHARS + 1)})
+        with patch.object(sentiment, "list_models", AsyncMock(return_value=["local"])), \
+             patch.object(sentiment.aiohttp, "ClientSession", return_value=client), \
+             patch.object(sentiment, "update_ui"), \
+             patch.object(sentiment, "add_to_tts_queue", AsyncMock()) as speak:
+            self.assertEqual(await sentiment.analyze_text("News", self.root, self.label, "oversize"), "error")
+            self.assertNotIn("oversize", sentiment.processed_story_ids)
+            self.assertNotIn("oversize", sentiment._inflight)
+            speak.assert_not_awaited()
+
+    async def test_oversized_stream_is_rejected_before_completion(self):
+        async def chunks():
+            yield b'{"response":"1234","done":false}\n'
+            yield b'{"response":"5678","done":false}\n'
+            self.fail("Oversized stream should stop before reading another chunk")
+        response = MagicMock()
+        response.content = chunks()
+        with patch.object(sentiment, "MAX_ANALYSIS_CHARS", 7):
+            with self.assertRaisesRegex(ValueError, "analysis limit"):
+                await sentiment._read_result(response, True)
+
     async def test_list_models(self):
         client, session = mock_http({"models": [{"name": "local:latest"}, {}]})
         with patch.object(sentiment.aiohttp, "ClientSession", return_value=client) as factory:
@@ -54,6 +106,7 @@ class TestSentimentAnalysis(unittest.IsolatedAsyncioTestCase):
         speak.assert_awaited_once_with(first)
         ui.assert_called_once_with(self.root, self.label, "AI analysis: " + first)
         self.assertEqual(session.post.call_args.kwargs["json"]["model"], "local:latest")
+        self.assertEqual(session.post.call_args.kwargs["json"]["options"]["num_predict"], 512)
         self.assertEqual(factory.call_args.kwargs["timeout"].total, 90)
 
     async def test_empty_result_is_retryable_and_silent(self):
