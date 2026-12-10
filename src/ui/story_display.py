@@ -43,7 +43,8 @@ def collect_stories(feeds):
             seen.add(key)
             story = dict(entry)
             story.update(title=title, description=plain(entry.get("description") or entry.get("summary")),
-                         source=source, published=plain(entry.get("published") or entry.get("updated")))
+                         source=source, published=plain(entry.get("published") or entry.get("updated")),
+                         retained=bool(item.get("retained")))
             stories.append(story)
     return stories
 
@@ -124,6 +125,8 @@ async def create_story_card(story, category, parent_frame):
     layout.addLayout(body, 1)
 
     published = plain(story.get("published")) or "Publication time not supplied"
+    if story.get("retained"):
+        published = "RETAINED FEED  /  " + published
     time_label = label(published, card, "color: #92a7bd; font-size: 13px;")
     time_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
     layout.addWidget(time_label)
