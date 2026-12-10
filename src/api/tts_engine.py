@@ -1,14 +1,18 @@
 """Bounded, lazy text-to-speech worker; no audio initialization at import."""
 import logging
+import os
 import queue
 import threading
+from time import monotonic
 
 import pyttsx3
+from api import qwen_voice
 
 tts_queue = queue.Queue(maxsize=8)
 _lock = threading.Lock()
 _worker = None
 _stopping = False
+QWEN_RETRY_SECONDS = 30
 
 
 def tts_is_speaking():
@@ -17,21 +21,54 @@ def tts_is_speaking():
 
 
 def process_tts_queue():
-    # Initialize and use the platform speech engine on the same thread.
-    try:
-        engine = pyttsx3.init()
-    except Exception:
-        logging.exception("TTS initialization failed; narration disabled for this worker")
-        engine = None
+    backend = os.getenv("STREAMPULSE_TTS_BACKEND", "system").lower()
+    engine = None
+    attempted_system = False
+    qwen_retry_at = None
+
+    def speak_system(text):
+        nonlocal engine, attempted_system
+        if not attempted_system:
+            attempted_system = True
+            try:
+                engine = pyttsx3.init()
+            except Exception:
+                logging.exception("System speech unavailable")
+        if engine is not None:
+            engine.say(text)
+            engine.runAndWait()
+
     try:
         while True:
             text = tts_queue.get()
             try:
                 if text is None:
                     return
-                if engine is not None:
-                    engine.say(text)
-                    engine.runAndWait()
+                if backend == "off":
+                    continue
+                if backend == "qwen":
+                    fallback = os.getenv("STREAMPULSE_QWEN_FALLBACK", "1") == "1"
+                    if qwen_retry_at is not None and monotonic() < qwen_retry_at:
+                        # Do not block each new story on a known unavailable service.
+                        if fallback:
+                            speak_system(text)
+                        continue
+                    try:
+                        audio = qwen_voice.synthesize(text)
+                    except Exception:
+                        qwen_retry_at = monotonic() + QWEN_RETRY_SECONDS
+                        logging.exception("Qwen synthesis unavailable; retry after %s seconds",
+                                          QWEN_RETRY_SECONDS)
+                        if fallback:
+                            speak_system(text)
+                    else:
+                        if qwen_retry_at is not None:
+                            logging.info("Qwen synthesis recovered")
+                        qwen_retry_at = None
+                        # Do not retry via another backend after a playback failure.
+                        qwen_voice.play_wav(audio)
+                else:
+                    speak_system(text)
             except Exception:
                 logging.exception("Speech playback failed")
             finally:
