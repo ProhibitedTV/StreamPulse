@@ -44,8 +44,8 @@ from PyQt5.QtWidgets import QVBoxLayout, QHBoxLayout, QFrame, QWidget, QGridLayo
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtGui import QPalette, QBrush, QPixmap
 from ui.story_display import create_story_card, clear_widgets
-from api.sentiment import analyze_text
-from api.tts_engine import add_to_tts_queue, tts_is_speaking
+from api.sentiment import analyze_text, processed_story_ids
+from api.tts_engine import tts_is_speaking
 from ui.stock_ticker import create_stock_ticker_widget
 from ui.stats_widgets import create_global_stats_widget, create_world_clock_widget
 
@@ -71,7 +71,8 @@ class MainWindow(QMainWindow):
         self.stock_data = stock_data
         self.current_story_index = {}
         self.progress_timers = {}
-        self.story_widgets = {}  # Initialize story_widgets as an empty dictionary
+        self.story_widgets = {}
+        self.sentiment_category_index = 0
         self.setup_main_frame()
 
     def setup_main_frame(self):
@@ -137,48 +138,25 @@ class MainWindow(QMainWindow):
         asyncio.ensure_future(rotate_story_cards())
 
     def start_right_rotation(self):
-        """Updates the sentiment widget based on TTS queue, independently of the story card rotation."""
-        async def update_sentiment():
-            logging.info("Checking if TTS is speaking...")
-            
-            timeout = 10  # Set a timeout to prevent indefinite waiting
-            time_waited = 0
-
-            # Wait for TTS to finish speaking or timeout
-            while tts_is_speaking():
-                logging.info("TTS is still speaking... waiting")
-                await asyncio.sleep(1)
-                time_waited += 1
-                if time_waited >= timeout:
-                    logging.warning("Timeout reached for TTS, forcing sentiment update.")
-                    break
-
-            logging.info("TTS has finished speaking, updating sentiment widget.")
-
-            # Fetch the current story's sentiment analysis
+        """Analyze at most one unseen story when narration is idle."""
+        async def monitor():
+            delay = 1000
             try:
-                story_title, sentiment_result = await self.get_current_sentiment_analysis()
-                if sentiment_result:
-                    self.sentiment_label.setText(f"Story: {story_title}\n\n{sentiment_result}")
-                    logging.info(f"Sentiment for '{story_title}' updated: {sentiment_result}")
-                else:
-                    logging.warning(f"No sentiment result returned for '{story_title}'")
-            except Exception as e:
-                logging.error(f"Error fetching sentiment analysis: {e}")
+                if not tts_is_speaking():
+                    title, result = await self.get_current_sentiment_analysis()
+                    if result == "error":
+                        delay = 15000
+                    elif result and result != "already_processed":
+                        self.sentiment_label.setPlainText(
+                            f"Story: {title}\n\nAI analysis: {result}"
+                        )
+            except Exception:
+                logging.exception("Sentiment rotation failed")
+                delay = 15000
+            finally:
+                QTimer.singleShot(delay, self.start_right_rotation)
 
-            # Add the new sentiment to TTS queue for speaking
-            try:
-                if sentiment_result:
-                    await add_to_tts_queue(sentiment_result)
-                    logging.info(f"Sentiment added to TTS queue: {sentiment_result}")
-            except Exception as e:
-                logging.error(f"Error adding sentiment to TTS queue: {e}")
-
-        async def monitor_tts_and_update():
-            await update_sentiment()
-            QTimer.singleShot(1000, self.start_right_rotation)  # Check every second if TTS has finished
-
-        asyncio.ensure_future(monitor_tts_and_update())
+        asyncio.ensure_future(monitor())
 
     async def update_story_card(self, category, story_card, stories, progress_bar):
         if category in self.progress_timers:
@@ -194,25 +172,27 @@ class MainWindow(QMainWindow):
         self.start_progress_bar(new_progress_bar, category, 30)
 
     async def get_current_sentiment_analysis(self):
-        """Fetch the latest sentiment analysis result for the currently displayed story."""
-        for category, (story_card, stories, progress_bar) in self.story_widgets.items():
-            current_index = self.current_story_index.get(category, 0)
-            story = stories[current_index]
-            story_title = story.get('title', 'No title available')
-            story_description = story.get('description', 'No description available')
-            full_text = f"Title: {story_title}. Description: {story_description}"
-            story_id = story.get('id', story_title)  # Use story 'id' or 'title' as the unique identifier
-
-            logging.info(f"Analyzing text for story: {story_title}")
-            sentiment_result = await analyze_text(
-                full_text,
-                root=self,
-                label=self.sentiment_label,
-                story_id=story_id,  # Pass the unique story identifier
-                model="llama3:latest"  # You can change this to use dynamic model selection
+        """Visit visible categories round-robin, skipping analyzed stories."""
+        categories = list(self.story_widgets)
+        for _ in categories:
+            index = self.sentiment_category_index % len(categories)
+            self.sentiment_category_index = index + 1
+            category = categories[index]
+            _, stories, _ = self.story_widgets[category]
+            if not stories:
+                continue
+            story = stories[self.current_story_index.get(category, 0) % len(stories)]
+            title = story.get("title") or "No title available"
+            description = story.get("description") or ""
+            story_id = story.get("id") or story.get("link") or (category, title)
+            if story_id in processed_story_ids:
+                continue
+            result = await analyze_text(
+                f"Title: {title}. Description: {description}",
+                root=self, label=self.sentiment_label, story_id=story_id,
             )
-            logging.info(f"Sentiment result for {story_title}: {sentiment_result}")
-            return story_title, sentiment_result
+            return title, result
+        return None, None
 
     def start_progress_bar(self, progress_bar, category, duration_seconds):
         progress_bar.setRange(0, 100)

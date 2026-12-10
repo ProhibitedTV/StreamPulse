@@ -103,6 +103,28 @@ python src/main.py
 
 ---
 
+## AI narration configuration
+
+StreamPulse defaults to a local Ollama server at `http://localhost:11434`.
+Set `OLLAMA_HOST` to a trusted Ollama server URL and optionally set
+`STREAMPULSE_OLLAMA_MODEL` to an installed model name. If the configured model
+is unavailable, StreamPulse uses the first model returned by the server.
+
+Analysis is labeled as AI-generated, not verified reporting. Unavailable models
+or failed requests do not generate spoken error messages. The news cards can
+continue rotating independently of analysis and narration. The narration
+worker uses the operating system's speech engine; audio requires a working
+speech backend.
+
+To run the focused offline narration regression suite after installing
+`aiohttp`, `PyQt5` and `pyttsx3`:
+
+```bash
+python -m unittest discover -s src/tests -p test_sentiment.py -v
+```
+
+Use `PYTHONPATH=src` (or set it in your shell) for direct test discovery.
+
 ## How StreamPulse Works
 
 - **News**: Automatically fetches stories from configured RSS feeds and presents them in real-time.
