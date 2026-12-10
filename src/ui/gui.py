@@ -40,10 +40,10 @@ This file manages the visual layout, real-time updates, and smooth transitions b
 import os
 import logging
 import asyncio
-from PyQt5.QtWidgets import QVBoxLayout, QHBoxLayout, QFrame, QWidget, QGridLayout, QMainWindow, QSizePolicy, QScrollArea, QTextEdit
+from PyQt5.QtWidgets import QVBoxLayout, QHBoxLayout, QFrame, QWidget, QGridLayout, QMainWindow, QSizePolicy, QScrollArea, QTextEdit, QLabel
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtGui import QPalette, QBrush, QPixmap
-from ui.story_display import create_story_card, clear_widgets
+from ui.story_display import create_story_card, clear_widgets, collect_stories
 from api.sentiment import analyze_text, processed_story_ids
 from api.tts_engine import tts_is_speaking
 from ui.stock_ticker import create_stock_ticker_widget
@@ -58,15 +58,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("StreamPulse News")
         self.setFixedSize(1920, 1080)
 
-        # Set background image
-        background_image_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../images/bg.png'))
-        palette = QPalette()
-        pixmap = QPixmap(background_image_path)
-        if not pixmap.isNull():
-            scaled_pixmap = pixmap.scaled(self.size(), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-            palette.setBrush(QPalette.Window, QBrush(scaled_pixmap))
-        self.setPalette(palette)
-
+        self.setStyleSheet("QMainWindow { background: #08111f; }")
         self.feeds_data = feeds_data
         self.stock_data = stock_data
         self.current_story_index = {}
@@ -80,7 +72,24 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.central_widget)
 
         self.main_layout = QVBoxLayout(self.central_widget)
+        self.main_layout.setContentsMargins(24, 16, 24, 16)
+        self.main_layout.setSpacing(12)
+        header = QFrame(self.central_widget)
+        header.setStyleSheet("background: #112439; border-radius: 5px;")
+        header.setFixedHeight(66)
+        header_layout = QHBoxLayout(header)
+        header_layout.setContentsMargins(18, 0, 18, 0)
+        brand = QLabel(os.environ.get("STREAMPULSE_BRAND", "STREAM PULSE"), header)
+        brand.setTextFormat(Qt.PlainText)
+        brand.setStyleSheet("font-size: 32px; font-weight: 800; color: #f2f7ff;")
+        header_layout.addWidget(brand)
+        header_layout.addStretch()
+        mode = QLabel("NEWS DESK  /  RSS SOURCES  /  AI COMMENTARY", header)
+        mode.setStyleSheet("font-size: 17px; font-weight: bold; color: #6dd9e8;")
+        header_layout.addWidget(mode)
+        self.main_layout.addWidget(header)
         content_layout = QHBoxLayout()
+        content_layout.setSpacing(16)
 
         # Left side (story cards)
         left_layout = QVBoxLayout()
@@ -88,7 +97,8 @@ class MainWindow(QMainWindow):
 
         self.news_grid_layout = QGridLayout()
         self.news_grid_frame = QFrame(self.central_widget)
-        self.news_grid_layout.setSpacing(15)
+        self.news_grid_layout.setSpacing(12)
+        self.news_grid_layout.setContentsMargins(0, 0, 0, 0)
         self.news_grid_frame.setLayout(self.news_grid_layout)
         left_layout.addWidget(self.news_grid_frame)
 
@@ -102,13 +112,18 @@ class MainWindow(QMainWindow):
         world_clock_widget = create_world_clock_widget()
         right_layout.addWidget(world_clock_widget)
 
+        analysis_header = QLabel("AI COMMENTARY  /  NOT VERIFIED REPORTING")
+        analysis_header.setWordWrap(True)
+        analysis_header.setStyleSheet("font-size: 17px; font-weight: bold; color: #6dd9e8;")
+        right_layout.addWidget(analysis_header)
+
         scroll_area = QScrollArea(self.central_widget)
         scroll_area.setWidgetResizable(True)
         scroll_area.setStyleSheet("border: none;")
         self.sentiment_label = QTextEdit("Sentiment Analysis: Loading...", self.central_widget)
         self.sentiment_label.setStyleSheet("""
-            font-size: 18px; font-weight: bold; padding: 15px; color: #3498db; 
-            background-color: #34495e; border-radius: 8px;
+            font-size: 21px; padding: 15px; color: #e6eef8;
+            background-color: #112439; border-radius: 5px;
         """)
         self.sentiment_label.setReadOnly(True)
         scroll_area.setWidget(self.sentiment_label)
@@ -122,23 +137,55 @@ class MainWindow(QMainWindow):
         self.stock_ticker.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.main_layout.addWidget(self.stock_ticker)
 
-        asyncio.ensure_future(self.update_news_grid())
-        self.start_left_rotation()  # Start the left side rotation
-        self.start_right_rotation()  # Start the right side TTS-driven update
+        self._closing = False
+        self._tasks = set()
+        self._schedule(self._initialize_news())
+
+    def _schedule(self, coroutine):
+        task = asyncio.ensure_future(coroutine)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
+
+    async def _initialize_news(self):
+        await self.update_news_grid()
+        if not self._closing:
+            QTimer.singleShot(30000, self.start_left_rotation)
+            self.start_right_rotation()
+
+    def closeEvent(self, event):
+        self._closing = True
+        for task in list(self._tasks):
+            task.cancel()
+        for timer in self.progress_timers.values():
+            timer.stop()
+        super().closeEvent(event)
 
     def start_left_rotation(self):
-        """Rotate the story cards on the left side independently every 30 seconds."""
-        async def rotate_story_cards():
-            tasks = []
-            for category, (story_card, stories, progress_bar) in self.story_widgets.items():
-                tasks.append(self.update_story_card(category, story_card, stories, progress_bar))
-            await asyncio.gather(*tasks)
-            QTimer.singleShot(30000, self.start_left_rotation)
+        if self._closing:
+            return
 
-        asyncio.ensure_future(rotate_story_cards())
+        async def rotate_story_cards():
+            try:
+                tasks = [
+                    self.update_story_card(category, card, stories, progress)
+                    for category, (card, stories, progress) in list(self.story_widgets.items())
+                ]
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception):
+                        logging.error("Story rotation failed: %s", result)
+            finally:
+                if not self._closing:
+                    QTimer.singleShot(30000, self.start_left_rotation)
+
+        self._schedule(rotate_story_cards())
 
     def start_right_rotation(self):
         """Analyze at most one unseen story when narration is idle."""
+        if self._closing:
+            return
+
         async def monitor():
             delay = 1000
             try:
@@ -154,22 +201,39 @@ class MainWindow(QMainWindow):
                 logging.exception("Sentiment rotation failed")
                 delay = 15000
             finally:
-                QTimer.singleShot(delay, self.start_right_rotation)
+                if not self._closing:
+                    QTimer.singleShot(delay, self.start_right_rotation)
 
-        asyncio.ensure_future(monitor())
+        self._schedule(monitor())
 
     async def update_story_card(self, category, story_card, stories, progress_bar):
-        if category in self.progress_timers:
-            self.progress_timers[category].stop()
-
+        if not stories:
+            return
         current_index = self.current_story_index.get(category, 0)
         next_index = (current_index + 1) % len(stories)
+        # Build before replacing: the previous headline stays visible during image fetch.
+        new_card, new_progress = await create_story_card(
+            stories[next_index], category, self.news_grid_frame
+        )
+        if self._closing:
+            new_card.deleteLater()
+            return
+        index = self.news_grid_layout.indexOf(story_card)
+        if index < 0:
+            new_card.deleteLater()
+            return
+        row, col, row_span, col_span = self.news_grid_layout.getItemPosition(index)
+        timer = self.progress_timers.pop(category, None)
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+        self.news_grid_layout.removeWidget(story_card)
+        story_card.hide()
+        story_card.deleteLater()
+        self.news_grid_layout.addWidget(new_card, row, col, row_span, col_span)
         self.current_story_index[category] = next_index
-
-        clear_widgets(story_card)
-        new_story_card, new_progress_bar = await create_story_card(stories[next_index], category, story_card)
-        story_card.layout().addWidget(new_story_card)
-        self.start_progress_bar(new_progress_bar, category, 30)
+        self.story_widgets[category] = (new_card, stories, new_progress)
+        self.start_progress_bar(new_progress, category, 30)
 
     async def get_current_sentiment_analysis(self):
         """Visit visible categories round-robin, skipping analyzed stories."""
@@ -198,18 +262,18 @@ class MainWindow(QMainWindow):
         progress_bar.setRange(0, 100)
         progress_bar.setValue(0)
         progress_interval = 1000  # 1 second interval
-        increment = 100 / duration_seconds
+        elapsed = 0
 
         def update_progress():
-            current_value = progress_bar.value()
-            new_value = current_value + increment
-            if new_value >= 100:
-                progress_bar.setValue(100)
-            else:
-                progress_bar.setValue(new_value)
+            nonlocal elapsed
+            elapsed += 1
+            progress_bar.setValue(min(100, round(elapsed * 100 / duration_seconds)))
+            if elapsed >= duration_seconds:
+                progress_timer.stop()
 
         if category in self.progress_timers:
             self.progress_timers[category].stop()
+            self.progress_timers[category].deleteLater()
 
         progress_timer = QTimer(self)
         progress_timer.timeout.connect(update_progress)
@@ -222,12 +286,17 @@ class MainWindow(QMainWindow):
             logging.error("News grid layout not initialized.")
             return
 
-        categories = list(self.feeds_data.keys())
+        categories = list(self.feeds_data.keys())[:6]
         if not categories:
-            logging.warning("No categories available to display.")
+            self.news_grid_layout.addWidget(QLabel("No RSS sources available"), 0, 0)
             return
 
         clear_widgets(self.news_grid_frame)
+        self.story_widgets.clear()
+        for timer in self.progress_timers.values():
+            timer.stop()
+            timer.deleteLater()
+        self.progress_timers.clear()
 
         row, col = 0, 0
         max_columns = 2
@@ -238,10 +307,7 @@ class MainWindow(QMainWindow):
                 logging.error(f"Feeds for category {category} are not a list: {feeds}")
                 continue
 
-            stories = []
-            for feed_dict in feeds:
-                feed_data = feed_dict.get('feed', {})
-                stories.extend(feed_data.get('entries', []))
+            stories = collect_stories(feeds)
 
             if not stories:
                 logging.warning(f"No stories found for category: {category}")
@@ -249,7 +315,6 @@ class MainWindow(QMainWindow):
 
             self.current_story_index[category] = 0
             story_card, progress_bar = await create_story_card(stories[0], category, self.news_grid_frame)
-            story_card.setFixedSize(580, 280)
             self.news_grid_layout.addWidget(story_card, row, col)
 
             self.story_widgets[category] = (story_card, stories, progress_bar)
@@ -259,3 +324,8 @@ class MainWindow(QMainWindow):
             if col >= max_columns:
                 col = 0
                 row += 1
+
+        if not self.story_widgets:
+            empty = QLabel("NEWS FEEDS UNAVAILABLE  /  No headlines received")
+            empty.setStyleSheet("color: #e6eef8; font-size: 26px;")
+            self.news_grid_layout.addWidget(empty, 0, 0)
