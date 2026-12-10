@@ -46,7 +46,9 @@ from PyQt5.QtGui import QPalette, QBrush, QPixmap
 from ui.story_display import create_story_card, clear_widgets, collect_stories
 from api.sentiment import analyze_text, processed_story_ids
 from api.tts_engine import tts_is_speaking
-from ui.stock_ticker import create_stock_ticker_widget
+from ui.stock_ticker import create_stock_ticker_widget, StockTicker, format_stock_data
+from api import fetchers
+from api.refresh import merge_feeds, health, interval, valid_quote
 from ui.stats_widgets import create_global_stats_widget, create_world_clock_widget
 
 # Set up logging
@@ -65,6 +67,8 @@ class MainWindow(QMainWindow):
         self.progress_timers = {}
         self.story_widgets = {}
         self.sentiment_category_index = 0
+        self._grid_lock = asyncio.Lock()
+        self._auto_refresh = os.getenv('STREAMPULSE_AUTO_REFRESH', '1') != '0'
         self.setup_main_frame()
 
     def setup_main_frame(self):
@@ -87,6 +91,9 @@ class MainWindow(QMainWindow):
         mode = QLabel("NEWS DESK  /  RSS SOURCES  /  AI COMMENTARY", header)
         mode.setStyleSheet("font-size: 17px; font-weight: bold; color: #6dd9e8;")
         header_layout.addWidget(mode)
+        self.feed_status = QLabel('', header)
+        self.feed_status.setStyleSheet('font-size: 14px; color: #c4d1df;')
+        header_layout.addWidget(self.feed_status)
         self.main_layout.addWidget(header)
         content_layout = QHBoxLayout()
         content_layout.setSpacing(16)
@@ -139,6 +146,7 @@ class MainWindow(QMainWindow):
 
         self._closing = False
         self._tasks = set()
+        self._update_feed_status()
         self._schedule(self._initialize_news())
 
     def _schedule(self, coroutine):
@@ -152,6 +160,45 @@ class MainWindow(QMainWindow):
         if not self._closing:
             QTimer.singleShot(30000, self.start_left_rotation)
             self.start_right_rotation()
+            if self._auto_refresh:
+                self._schedule(self._refresh_loop(
+                    self.refresh_news, interval("STREAMPULSE_RSS_REFRESH_SECONDS", 300)))
+                self._schedule(self._refresh_loop(
+                    self.refresh_market, interval("STREAMPULSE_MARKET_REFRESH_SECONDS", 900)))
+
+    async def _refresh_loop(self, refresh, seconds):
+        while not self._closing:
+            await asyncio.sleep(seconds)
+            try:
+                await refresh()
+            except Exception:
+                logging.exception("Refresh failed")
+
+    def _update_feed_status(self):
+        fresh, retained, unavailable = health(self.feeds_data)
+        self.feed_status.setText(f"RSS {fresh} received / {retained} retained / {unavailable} unavailable")
+
+    async def refresh_news(self):
+        incoming = await fetchers.initialize_feeds()
+        if self._closing:
+            return
+        async with self._grid_lock:
+            self.feeds_data = merge_feeds(self.feeds_data, incoming)
+            self._update_feed_status()
+            available = {category for category, feeds in list(self.feeds_data.items())[:6]
+                         if collect_stories(feeds)}
+            if available != set(self.story_widgets):
+                await self.update_news_grid()
+
+    async def refresh_market(self):
+        quotes = await fetchers.refresh_stock_quotes(list(self.stock_data) or fetchers.STOCKS)
+        if self._closing:
+            return
+        self.stock_data = {symbol: value if valid_quote(value) else None
+                           for symbol, value in quotes.items()}
+        ticker = self.stock_ticker.findChild(StockTicker)
+        if ticker is not None:
+            ticker.set_ticker_text(format_stock_data(self.stock_data))
 
     def closeEvent(self, event):
         self._closing = True
@@ -167,11 +214,12 @@ class MainWindow(QMainWindow):
 
         async def rotate_story_cards():
             try:
-                tasks = [
-                    self.update_story_card(category, card, stories, progress)
-                    for category, (card, stories, progress) in list(self.story_widgets.items())
-                ]
-                results = await asyncio.gather(*tasks, return_exceptions=True)
+                async with self._grid_lock:
+                    tasks = [
+                        self.update_story_card(category, card, stories, progress)
+                        for category, (card, stories, progress) in list(self.story_widgets.items())
+                    ]
+                    results = await asyncio.gather(*tasks, return_exceptions=True)
                 for result in results:
                     if isinstance(result, Exception):
                         logging.error("Story rotation failed: %s", result)
@@ -210,7 +258,18 @@ class MainWindow(QMainWindow):
         if not stories:
             return
         current_index = self.current_story_index.get(category, 0)
-        next_index = (current_index + 1) % len(stories)
+        current = stories[current_index % len(stories)]
+        latest = collect_stories(self.feeds_data.get(category, [])) or stories
+
+        def key(story):
+            return story.get("link") or story.get("id") or (story.get("source"), story.get("title"))
+
+        old_keys = {key(story) for story in stories}
+        next_index = next((i for i, item in enumerate(latest) if key(item) not in old_keys), None)
+        if next_index is None:
+            position = next((i for i, item in enumerate(latest) if key(item) == key(current)), -1)
+            next_index = (position + 1) % len(latest)
+        stories = latest
         # Build before replacing: the previous headline stays visible during image fetch.
         new_card, new_progress = await create_story_card(
             stories[next_index], category, self.news_grid_frame
@@ -287,10 +346,6 @@ class MainWindow(QMainWindow):
             return
 
         categories = list(self.feeds_data.keys())[:6]
-        if not categories:
-            self.news_grid_layout.addWidget(QLabel("No RSS sources available"), 0, 0)
-            return
-
         clear_widgets(self.news_grid_frame)
         self.story_widgets.clear()
         for timer in self.progress_timers.values():

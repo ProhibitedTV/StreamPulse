@@ -185,3 +185,7 @@ We welcome contributions! Whether you have suggestions for new features, want to
 ## License
 
 StreamPulse is open-source software, licensed under the MIT License. This means you are free to use, modify, and distribute it, as long as you retain the original license.
+
+## Continuous operation
+
+RSS feeds refresh every five minutes and market snapshots every fifteen minutes by default. Set `STREAMPULSE_RSS_REFRESH_SECONDS` or `STREAMPULSE_MARKET_REFRESH_SECONDS` to change these intervals (30–86400 seconds). Set `STREAMPULSE_AUTO_REFRESH=0` to disable automatic refresh. Failed RSS sources retain their last received headlines, labeled as retained when cards rotate. Unavailable market quotes show N/A and may be delayed. New headlines are prioritized at the next card rotation.
