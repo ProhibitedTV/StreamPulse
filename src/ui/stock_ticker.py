@@ -1,132 +1,73 @@
-"""
-ui/stock_ticker.py
+"""Pixel-scrolling market ticker with bounded text and explicit availability."""
+import math
+from PyQt5.QtWidgets import QWidget, QLabel, QHBoxLayout
+from PyQt5.QtCore import QTimer, Qt, QElapsedTimer
+from PyQt5.QtGui import QPainter, QColor, QFont, QFontMetrics
 
-This module defines the StockTicker widget, which displays scrolling stock prices.
-It includes functionality to dynamically update and scroll the ticker text for real-time stock price display.
-"""
 
-import logging
-from PyQt5.QtWidgets import QLabel, QHBoxLayout, QWidget
-from PyQt5.QtCore import QTimer, Qt, QEvent
-from PyQt5.QtGui import QFontMetrics
-
-# Set up logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+def format_stock_data(stock_data):
+    quotes = []
+    for symbol, price in stock_data.items():
+        try:
+            number = float(price)
+            if not math.isfinite(number) or number <= 0:
+                raise ValueError()
+            value = f"{number:,.2f}"
+        except (TypeError, ValueError):
+            value = "N/A"
+        quotes.append(f"{symbol}  {value}")
+    return "     •     ".join(quotes) or "Quotes unavailable"
 
 
 class StockTicker(QWidget):
     def __init__(self, stock_data, parent=None):
-        """
-        Initializes the stock ticker widget.
-
-        Args:
-            stock_data (dict): Dictionary of stock symbols and their current prices.
-            parent (QWidget): The parent widget.
-        """
-        super(StockTicker, self).__init__(parent)
-
-        # Initialize the label for displaying the stock ticker
-        self.stock_label = QLabel(self)
-        self.stock_label.setStyleSheet("font-size: 18px; font-family: Helvetica; color: white;")
-        self.stock_label.setAlignment(Qt.AlignLeft)
-
-        # Set up the layout for the ticker to fill the width
-        layout = QHBoxLayout(self)
-        layout.addWidget(self.stock_label)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        # Initialize ticker text and scroll position
-        self.ticker_text = ""
-        self.scroll_position = 0
-
-        # Timer for scrolling the ticker
+        super().__init__(parent)
+        self.setFixedHeight(40)
+        self.setFont(QFont("Sans Serif", 13))
+        self._offset = 0.0
+        self._clock = QElapsedTimer()
+        self._clock.start()
+        self.set_ticker_text(format_stock_data(stock_data))
         self.scroll_timer = QTimer(self)
         self.scroll_timer.timeout.connect(self.scroll_ticker)
-        self.scroll_timer.start(30)  # Control the scroll speed
+        self.scroll_timer.start(16)
 
-        # Set to expand across full width
-        self.setFixedHeight(40)
-        self.setAutoFillBackground(True)
-
-        # Set the ticker text using the passed-in stock data
-        self.set_ticker_text(format_stock_data(stock_data))
-
-    def set_ticker_text(self, stock_text):
-        """
-        Updates the ticker text with the latest stock prices.
-
-        Args:
-            stock_text (str): The updated stock prices to be displayed in the ticker.
-        """
-        self.ticker_text = stock_text + " " * 10  # Add some space between repetitions
-        self.scroll_position = 0  # Reset scroll position
-        self.update()  # Trigger a redraw to ensure changes are visible
-        logging.info("Stock ticker text updated.")
+    def set_ticker_text(self, text):
+        self.ticker_text = (text or "Quotes unavailable") + "        •        "
+        self._offset = 0.0
+        self._clock.restart()
+        self.update()
 
     def scroll_ticker(self):
-        """
-        Scrolls the stock ticker text from right to left.
-        This method continuously updates the displayed portion of the ticker.
-        """
-        if not self.ticker_text:
-            return  # Skip scrolling if no ticker text is set
+        elapsed = min(self._clock.restart(), 100)
+        span = max(1, QFontMetrics(self.font()).horizontalAdvance(self.ticker_text))
+        self._offset = (self._offset + elapsed * 0.07) % span
+        self.update()
 
-        font_metrics = QFontMetrics(self.stock_label.font())
-        text_width = font_metrics.width(self.ticker_text)
-
-        # If the text is smaller than the label width, append the text to fill it
-        while text_width < self.width():
-            self.ticker_text += " " + self.ticker_text
-            text_width = font_metrics.width(self.ticker_text)
-
-        # Scroll the text by incrementing the scroll position
-        self.scroll_position += 1
-        display_text = self.ticker_text[self.scroll_position:] + self.ticker_text[:self.scroll_position]
-        self.stock_label.setText(display_text)  # Update the label with the new text
-
-        # Reset the scroll position if it exceeds the length of the ticker text
-        if self.scroll_position >= len(self.ticker_text):
-            self.scroll_position = 0
-
-    def resizeEvent(self, event):
-        """
-        Ensures the ticker stretches across the full width of the parent window.
-        """
-        self.stock_label.setFixedWidth(self.width())
-        super(StockTicker, self).resizeEvent(event)
-
-
-def format_stock_data(stock_data):
-    """
-    Formats the stock data for the ticker text.
-
-    Args:
-        stock_data (dict): Dictionary of stock symbols and their current prices.
-
-    Returns:
-        str: Formatted string for the ticker text.
-    """
-    return " | ".join([f"{symbol}: {price}" for symbol, price in stock_data.items()])
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#112439"))
+        painter.setPen(QColor("#e6eef8"))
+        painter.setFont(self.font())
+        fm = painter.fontMetrics()
+        span = max(1, fm.horizontalAdvance(self.ticker_text))
+        baseline = (self.height() - fm.height()) // 2 + fm.ascent()
+        x = -int(self._offset)
+        while x < self.width():
+            painter.drawText(x, baseline, self.ticker_text)
+            x += span
 
 
 def create_stock_ticker_widget(stock_data):
-    """
-    Creates a stock ticker widget with the necessary layout and styling.
-
-    Args:
-        stock_data (dict): Dictionary of stock symbols and their current prices.
-
-    Returns:
-        QWidget: The stock ticker widget frame.
-    """
-    stock_ticker_frame = QWidget()
-    stock_ticker_frame.setStyleSheet("background-color: #17a2b8; padding: 0px; margin: 0px;")
-
-    # Create the StockTicker widget with the provided stock data and add it to the stock ticker frame
-    stock_ticker = StockTicker(stock_data, stock_ticker_frame)
-
-    # Set up the layout
-    layout = QHBoxLayout(stock_ticker_frame)
-    layout.addWidget(stock_ticker)
-
-    return stock_ticker_frame
+    frame = QWidget()
+    frame.setStyleSheet("background: #112439;")
+    layout = QHBoxLayout(frame)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(8)
+    label = QLabel("  MARKET SNAPSHOT  ")
+    label.setStyleSheet("color: #08111f; background: #6dd9e8; font-size: 15px; font-weight: bold;")
+    label.setAlignment(Qt.AlignCenter)
+    label.setFixedHeight(40)
+    layout.addWidget(label)
+    layout.addWidget(StockTicker(stock_data, frame), 1)
+    return frame
