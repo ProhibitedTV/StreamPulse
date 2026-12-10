@@ -1,9 +1,11 @@
 """Bounded, lazy text-to-speech worker; no audio initialization at import."""
 import logging
+import os
 import queue
 import threading
 
 import pyttsx3
+from api import qwen_voice
 
 tts_queue = queue.Queue(maxsize=8)
 _lock = threading.Lock()
@@ -17,21 +19,42 @@ def tts_is_speaking():
 
 
 def process_tts_queue():
-    # Initialize and use the platform speech engine on the same thread.
-    try:
-        engine = pyttsx3.init()
-    except Exception:
-        logging.exception("TTS initialization failed; narration disabled for this worker")
-        engine = None
+    backend = os.getenv("STREAMPULSE_TTS_BACKEND", "system").lower()
+    engine = None
+    attempted_system = False
+
+    def speak_system(text):
+        nonlocal engine, attempted_system
+        if not attempted_system:
+            attempted_system = True
+            try:
+                engine = pyttsx3.init()
+            except Exception:
+                logging.exception("System speech unavailable")
+        if engine is not None:
+            engine.say(text)
+            engine.runAndWait()
+
     try:
         while True:
             text = tts_queue.get()
             try:
                 if text is None:
                     return
-                if engine is not None:
-                    engine.say(text)
-                    engine.runAndWait()
+                if backend == "off":
+                    continue
+                if backend == "qwen":
+                    try:
+                        audio = qwen_voice.synthesize(text)
+                    except Exception:
+                        logging.exception("Qwen synthesis unavailable")
+                        if os.getenv("STREAMPULSE_QWEN_FALLBACK", "1") == "1":
+                            speak_system(text)
+                    else:
+                        # Do not retry via another backend after a playback failure.
+                        qwen_voice.play_wav(audio)
+                else:
+                    speak_system(text)
             except Exception:
                 logging.exception("Speech playback failed")
             finally:
