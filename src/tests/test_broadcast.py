@@ -1,5 +1,7 @@
 import asyncio
 import os
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from datetime import datetime, timezone
@@ -8,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from types import SimpleNamespace
 from PyQt5.QtWidgets import QApplication, QWidget, QLabel
 from ui import gui, story_display
+from api.broadcast_health import BroadcastHealth
 from ui.stock_ticker import StockTicker, format_stock_data
 
 
@@ -126,6 +129,61 @@ class BroadcastTests(unittest.TestCase):
                 window.get_current_sentiment_analysis.assert_not_awaited()
 
         asyncio.run(run())
+
+    def test_health_atomic_snapshot_and_write_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "health.json"
+            monitor = BroadcastHealth(path)
+            fields = dict(rss=(2, 1, 3), quotes=(4, 2), cards=2,
+                          ai_active=False, speech_busy=True, auto_refresh=True)
+            self.assertTrue(monitor.publish(**fields))
+            initial = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(initial["rss"], {"received": 2, "retained": 1, "unavailable": 3})
+            self.assertEqual(initial["market"], {"available": 4, "unavailable": 2})
+            self.assertEqual(initial["state"], "running")
+            self.assertIsNone(initial["news_refresh_completed_utc"])
+            with patch("api.broadcast_health.os.replace", side_effect=PermissionError("busy")):
+                self.assertFalse(monitor.publish(**fields))
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), initial)
+                self.assertEqual(list(Path(directory).iterdir()), [path])
+            monitor.news_completed_at = "fixture-time"
+            self.assertTrue(monitor.publish(**fields, state="stopped"))
+            final = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(final["sequence"], 3)
+            self.assertEqual(final["state"], "stopped")
+            self.assertEqual(final["news_refresh_completed_utc"], "fixture-time")
+
+    def test_health_timer_reports_gui_progress_and_stops_on_close(self):
+        async def run(directory):
+            path = Path(directory) / "health.json"
+            with patch.dict(os.environ, {"STREAMPULSE_HEALTH_FILE": str(path),
+                                         "STREAMPULSE_AUTO_REFRESH": "0"}), \
+                 patch.object(gui, "create_global_stats_widget", return_value=QLabel("stats")), \
+                 patch.object(gui, "create_world_clock_widget", return_value=QLabel("clock")), \
+                 patch.object(gui.MainWindow, "start_right_rotation"):
+                window = gui.MainWindow({}, {"A": "123", "B": None})
+                try:
+                    await asyncio.gather(*list(window._tasks))
+                    self.assertTrue(window._health_timer.isActive())
+                    with patch.object(gui.fetchers, "initialize_feeds", AsyncMock(return_value={})):
+                        await window.refresh_news()
+                    with patch.object(gui.fetchers, "refresh_stock_quotes",
+                                      AsyncMock(return_value={"A": "130", "B": None})):
+                        await window.refresh_market()
+                    window._health_timer.timeout.emit()
+                    snapshot = json.loads(path.read_text(encoding="utf-8"))
+                    self.assertEqual(snapshot["sequence"], 2)
+                    self.assertEqual(snapshot["market"], {"available": 1, "unavailable": 1})
+                    self.assertIsNotNone(snapshot["news_refresh_completed_utc"])
+                    self.assertIsNotNone(snapshot["market_refresh_completed_utc"])
+                    self.assertFalse(snapshot["auto_refresh"])
+                finally:
+                    window.close()
+                self.assertFalse(window._health_timer.isActive())
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["state"], "stopped")
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(run(directory))
 
     def test_grid_rotation_and_capture(self):
         async def run():
