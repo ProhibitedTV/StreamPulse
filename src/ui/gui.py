@@ -49,7 +49,7 @@ from api.sentiment import analyze_text, processed_story_ids
 from api.tts_engine import tts_is_speaking
 from ui.stock_ticker import create_stock_ticker_widget, StockTicker, format_stock_data
 from api import fetchers
-from api.refresh import merge_feeds, health, interval, valid_quote
+from api.refresh import merge_feeds, health, interval, valid_quote, AnalysisBackoff
 from ui.stats_widgets import create_global_stats_widget, create_world_clock_widget
 
 # Set up logging
@@ -70,6 +70,7 @@ class MainWindow(QMainWindow):
         self.sentiment_category_index = 0
         self._grid_lock = asyncio.Lock()
         self._analysis_active = False
+        self._analysis_backoff = AnalysisBackoff()
         self._featured_story = None
         self._featured_category = ''
         self._auto_refresh = os.getenv('STREAMPULSE_AUTO_REFRESH', '1') != '0'
@@ -268,14 +269,15 @@ class MainWindow(QMainWindow):
                 if not tts_is_speaking():
                     title, result = await self.get_current_sentiment_analysis()
                     if result == "error":
-                        delay = 15000
+                        delay = self._analysis_backoff.failed()
                     elif result and result != "already_processed":
+                        self._analysis_backoff.reset()
                         self.sentiment_label.setPlainText(
                             f"Story: {title}\n\nAI analysis: {result}"
                         )
             except Exception:
                 logging.exception("Sentiment rotation failed")
-                delay = 15000
+                delay = self._analysis_backoff.failed()
             finally:
                 if not self._closing:
                     QTimer.singleShot(delay, self.start_right_rotation)

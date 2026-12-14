@@ -4,7 +4,8 @@ import unittest
 from pathlib import Path
 from datetime import datetime, timezone
 from ui.lower_third import LowerThird, headline_status
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
 from PyQt5.QtWidgets import QApplication, QWidget, QLabel
 from ui import gui, story_display
 from ui.stock_ticker import StockTicker, format_stock_data
@@ -77,6 +78,54 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual(ticker.ticker_text, before)
         self.assertIn("N/A", format_stock_data({"BAD": {"error": "unavailable"}}))
         ticker.close()
+
+    def test_ai_outage_backs_off_and_success_restores_normal_rotation(self):
+        async def run():
+            scheduled = []
+            window = SimpleNamespace(
+                _closing=False, _analysis_backoff=gui.AnalysisBackoff(),
+                _schedule=scheduled.append, start_right_rotation=MagicMock(),
+                sentiment_label=MagicMock(),
+                get_current_sentiment_analysis=AsyncMock(side_effect=[
+                    ("A", "error"), ("B", "error"), ("C", "error"),
+                    ("D", "error"), ("E", "error"), ("F", "error"),
+                    ("G", "error"), (None, None), ("H", "already_processed"),
+                    ("I", "Recovered."), ("J", "error"),
+                    RuntimeError("temporary failure"),
+                ]),
+            )
+            with patch.object(gui, "tts_is_speaking", return_value=False), \
+                 patch.object(gui.QTimer, "singleShot") as timer:
+                for expected in (15000, 30000, 60000, 120000, 240000,
+                                 300000, 300000, 1000, 1000, 1000, 15000, 30000):
+                    gui.MainWindow.start_right_rotation(window)
+                    await scheduled.pop()
+                    timer.assert_called_with(expected, window.start_right_rotation)
+                window.sentiment_label.setPlainText.assert_called_once_with(
+                    "Story: I\n\nAI analysis: Recovered.")
+                self.assertEqual(window.get_current_sentiment_analysis.await_count, 12)
+
+        asyncio.run(run())
+
+    def test_ai_rotation_does_not_probe_while_speaking_or_after_close(self):
+        async def run():
+            scheduled = []
+            window = SimpleNamespace(
+                _closing=False, _analysis_backoff=gui.AnalysisBackoff(),
+                _schedule=scheduled.append, start_right_rotation=MagicMock(),
+                get_current_sentiment_analysis=AsyncMock(),
+            )
+            with patch.object(gui, "tts_is_speaking", return_value=True), \
+                 patch.object(gui.QTimer, "singleShot") as timer:
+                gui.MainWindow.start_right_rotation(window)
+                await scheduled.pop()
+                timer.assert_called_once_with(1000, window.start_right_rotation)
+                window._closing = True
+                gui.MainWindow.start_right_rotation(window)
+                self.assertEqual(scheduled, [])
+                window.get_current_sentiment_analysis.assert_not_awaited()
+
+        asyncio.run(run())
 
     def test_grid_rotation_and_capture(self):
         async def run():

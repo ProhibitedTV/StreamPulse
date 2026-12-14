@@ -50,3 +50,20 @@ def valid_quote(value):
         return math.isfinite(number) and number > 0
     except (TypeError, ValueError):
         return False
+
+
+class AnalysisBackoff:
+    """Event-loop-owned bounded retry schedule for failed AI commentary."""
+    INITIAL_MS = 15000
+    MAX_MS = 300000
+
+    def __init__(self):
+        self.reset()
+
+    def failed(self):
+        delay = self._next_ms
+        self._next_ms = min(delay * 2, self.MAX_MS)
+        return delay
+
+    def reset(self):
+        self._next_ms = self.INITIAL_MS
