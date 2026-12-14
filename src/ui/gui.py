@@ -44,6 +44,7 @@ from PyQt5.QtWidgets import QVBoxLayout, QHBoxLayout, QFrame, QWidget, QGridLayo
 from PyQt5.QtCore import QTimer, Qt
 from PyQt5.QtGui import QPalette, QBrush, QPixmap
 from ui.story_display import create_story_card, clear_widgets, collect_stories
+from ui.lower_third import LowerThird
 from api.sentiment import analyze_text, processed_story_ids
 from api.tts_engine import tts_is_speaking
 from ui.stock_ticker import create_stock_ticker_widget, StockTicker, format_stock_data
@@ -68,6 +69,9 @@ class MainWindow(QMainWindow):
         self.story_widgets = {}
         self.sentiment_category_index = 0
         self._grid_lock = asyncio.Lock()
+        self._analysis_active = False
+        self._featured_story = None
+        self._featured_category = ''
         self._auto_refresh = os.getenv('STREAMPULSE_AUTO_REFRESH', '1') != '0'
         self.setup_main_frame()
 
@@ -138,6 +142,10 @@ class MainWindow(QMainWindow):
 
         self.main_layout.addLayout(content_layout)
 
+        self.lower_third = LowerThird(self.central_widget,
+            animate=os.getenv('STREAMPULSE_REDUCED_MOTION', '0') != '1')
+        self.main_layout.addWidget(self.lower_third)
+
         # Stock ticker
         self.stock_ticker = create_stock_ticker_widget(self.stock_data)
         self.stock_ticker.setFixedHeight(40)
@@ -157,6 +165,7 @@ class MainWindow(QMainWindow):
 
     async def _initialize_news(self):
         await self.update_news_grid()
+        self._show_first_feature()
         if not self._closing:
             QTimer.singleShot(30000, self.start_left_rotation)
             self.start_right_rotation()
@@ -165,6 +174,18 @@ class MainWindow(QMainWindow):
                     self.refresh_news, interval("STREAMPULSE_RSS_REFRESH_SECONDS", 300)))
                 self._schedule(self._refresh_loop(
                     self.refresh_market, interval("STREAMPULSE_MARKET_REFRESH_SECONDS", 900)))
+
+    def _show_first_feature(self):
+        if self.story_widgets:
+            category, (_, stories, _) = next(iter(self.story_widgets.items()))
+            self._feature(stories[self.current_story_index.get(category, 0) % len(stories)], category)
+        else:
+            self._feature(None, "")
+
+    def _feature(self, story, category):
+        self._featured_story = dict(story) if story else None
+        self._featured_category = category
+        self.lower_third.set_story(self._featured_story, category)
 
     async def _refresh_loop(self, refresh, seconds):
         while not self._closing:
@@ -189,6 +210,13 @@ class MainWindow(QMainWindow):
                          if collect_stories(feeds)}
             if available != set(self.story_widgets):
                 await self.update_news_grid()
+                if not tts_is_speaking() and not self._analysis_active:
+                    self._show_first_feature()
+            if self._featured_story:
+                for item in collect_stories(self.feeds_data.get(self._featured_category, [])):
+                    if (item.get('link') or item.get('id') or item.get('title')) == (self._featured_story.get('link') or self._featured_story.get('id') or self._featured_story.get('title')):
+                        self._feature(item, self._featured_category)
+                        break
 
     async def refresh_market(self):
         quotes = await fetchers.refresh_stock_quotes(list(self.stock_data) or fetchers.STOCKS)
@@ -293,6 +321,8 @@ class MainWindow(QMainWindow):
         self.current_story_index[category] = next_index
         self.story_widgets[category] = (new_card, stories, new_progress)
         self.start_progress_bar(new_progress, category, 30)
+        if self._featured_category == category and not tts_is_speaking() and not self._analysis_active:
+            self._feature(stories[next_index], category)
 
     async def get_current_sentiment_analysis(self):
         """Visit visible categories round-robin, skipping analyzed stories."""
@@ -310,11 +340,16 @@ class MainWindow(QMainWindow):
             story_id = story.get("id") or story.get("link") or (category, title)
             if story_id in processed_story_ids:
                 continue
-            result = await analyze_text(
-                f"Title: {title}. Description: {description}",
-                root=self, label=self.sentiment_label, story_id=story_id,
-            )
-            return title, result
+            self._feature(story, category)
+            self._analysis_active = True
+            try:
+                result = await analyze_text(
+                    f"Title: {title}. Description: {description}",
+                    root=self, label=self.sentiment_label, story_id=story_id,
+                )
+                return title, result
+            finally:
+                self._analysis_active = False
         return None, None
 
     def start_progress_bar(self, progress_bar, category, duration_seconds):

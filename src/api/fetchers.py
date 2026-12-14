@@ -47,12 +47,18 @@ import bleach
 import json
 import certifi
 import hashlib
+import re
+import tempfile
 
 # Constants
 RSS_FETCH_TIMEOUT = 15  # 15 seconds timeout for RSS fetching
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 DEFAULT_IMAGE_PATH = os.path.join(PROJECT_ROOT, "images", "default.png")
 CACHE_DIR = os.environ.get("STREAMPULSE_CACHE_DIR", os.path.join(PROJECT_ROOT, "cache", "images"))
+MAX_CACHE_ENTRIES = 512
+MAX_CACHE_BYTES = 128 * 1024 * 1024
+MAX_IMAGE_PIXELS = 16_000_000
+CACHE_FILENAME = re.compile(r"[0-9a-f]{32}\.png")
 STOCKS = [
     # Technology
     "AAPL", "GOOGL", "MSFT", "AMZN", "META", "TSLA", "NFLX", "NVDA", "AMD", "INTC",
@@ -192,59 +198,138 @@ def attempt_html_scraping(content, feed_url):
         logging.error(f"Failed HTML scraping for {feed_url}: {e}")
         return {'entries': []}
 
-def cache_image_path(url):
-    """
-    Generates a hashed file path for caching images based on their URL.
-    """
+def cache_image_path(url, width=None, height=None):
+    """Key resized images by URL and target dimensions."""
     os.makedirs(CACHE_DIR, exist_ok=True)
+    key = url if width is None and height is None else json.dumps([url, width, height])
+    return os.path.join(CACHE_DIR, hashlib.md5(key.encode()).hexdigest() + ".png")
 
-    file_name = hashlib.md5(url.encode()).hexdigest() + ".png"
-    return os.path.join(CACHE_DIR, file_name)
+
+def prune_image_cache():
+    """Evict least recently used managed PNGs; never remove unrelated files."""
+    try:
+        entries = []
+        with os.scandir(CACHE_DIR) as directory:
+            for entry in directory:
+                if not CACHE_FILENAME.fullmatch(entry.name):
+                    continue
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        info = entry.stat(follow_symlinks=False)
+                        entries.append((info.st_mtime_ns, entry.path, info.st_size))
+                except OSError:
+                    continue
+        total = sum(size for _, _, size in entries)
+        remaining = len(entries)
+        for _, path, size in sorted(entries):
+            if remaining <= MAX_CACHE_ENTRIES and total <= MAX_CACHE_BYTES:
+                break
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                logging.warning("Unable to evict cached image: %s", path)
+                continue
+            remaining -= 1
+            total -= size
+    except OSError:
+        logging.warning("Image cache unavailable for pruning")
+
+
+async def read_image_body(response, max_file_size):
+    """Limit actual decoded HTTP body bytes, even without Content-Length."""
+    declared = response.headers.get("Content-Length")
+    if declared and int(declared) > max_file_size:
+        raise ValueError("Image exceeds download limit")
+    data = bytearray()
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        if len(data) + len(chunk) > max_file_size:
+            raise ValueError("Image exceeds download limit")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def resized_image_bytes(data, width, height):
+    """Check dimensions before pixel decoding and return a small PNG."""
+    with Image.open(io.BytesIO(data)) as image:
+        if image.width * image.height > MAX_IMAGE_PIXELS:
+            raise ValueError("Image exceeds decoded pixel limit")
+        image.verify()
+    with Image.open(io.BytesIO(data)) as image:
+        resized = image.resize((width, height), Image.Resampling.LANCZOS)
+        if resized.mode in ("RGBA", "LA") or (resized.mode == "P" and "transparency" in resized.info):
+            background = Image.new("RGB", (width, height), (255, 255, 255))
+            background.paste(resized, mask=resized.convert("RGBA").getchannel("A"))
+            resized = background
+        else:
+            resized = resized.convert("RGB")
+        with io.BytesIO() as output:
+            resized.save(output, format="PNG")
+            return output.getvalue()
+
+
+def save_cached_image(path, data):
+    """Write atomically; a full or read-only cache must not prevent display."""
+    if len(data) > MAX_CACHE_BYTES:
+        return
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=CACHE_DIR, delete=False) as handle:
+            temporary = handle.name
+            handle.write(data)
+        os.replace(temporary, path)
+        temporary = None
+    except OSError:
+        logging.warning("Unable to cache news image")
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+        prune_image_cache()
+
 
 async def fetch_image(url, width, height, max_file_size=5 * 1024 * 1024):
-    """
-    Asynchronously fetches and resizes an image from the provided URL, with caching for repeated requests.
-    Returns a QPixmap object.
-    """
-    cached_path = cache_image_path(url)
-    
-    # Return cached image if it exists
-    if os.path.exists(cached_path):
-        logging.info(f"Loading cached image for URL: {url}")
-        return QPixmap(cached_path)
+    """Fetch bounded image data with a best-effort, size-limited disk cache."""
+    cached_path = None
+    try:
+        cached_path = cache_image_path(url, width, height)
+        if os.path.isfile(cached_path) and not os.path.islink(cached_path):
+            # Only trust cached images small enough to be normal resized PNGs.
+            if os.path.getsize(cached_path) <= max_file_size:
+                pixmap = QPixmap(cached_path)
+                if not pixmap.isNull() and (pixmap.width(), pixmap.height()) == (width, height):
+                    try:
+                        os.utime(cached_path, None)
+                    except OSError:
+                        pass
+                    prune_image_cache()
+                    return pixmap
+            os.unlink(cached_path)
+        prune_image_cache()
+    except OSError:
+        logging.warning("Unable to access image cache")
+        cached_path = None
 
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, timeout=RSS_FETCH_TIMEOUT) as response:
-                content_type = response.headers.get("Content-Type", "").lower()
-                if not content_type.startswith("image/"):
-                    raise ValueError(f"Invalid content type {content_type} for image URL {url}")
-
-                content_length = response.headers.get("Content-Length")
-                if content_length and int(content_length) > max_file_size:
-                    raise ValueError(f"Image too large (>{max_file_size} bytes) for URL {url}")
-                
-                image_data = await response.read()
-
-                image = Image.open(io.BytesIO(image_data))
-                image.verify()
-                image = Image.open(io.BytesIO(image_data))  # Reload after verification
-
-                image = image.resize((width, height), Image.Resampling.LANCZOS)
-
-                if image.mode in ('RGBA', 'LA') or (image.mode == 'P' and 'transparency' in image.info):
-                    background = Image.new("RGB", (width, height), (255, 255, 255))
-                    background.paste(image, mask=image.convert('RGBA').split()[3])
-                    image = background
-
-                # Cache the image
-                image.save(cached_path, format="PNG")
-
-                pixmap = QPixmap(cached_path)
-                return pixmap
-
+                response.raise_for_status()
+                if not response.headers.get("Content-Type", "").lower().startswith("image/"):
+                    raise ValueError("Invalid image content type")
+                data = await read_image_body(response, max_file_size)
+        # Pillow work is CPU-only; Qt pixmaps remain on the GUI thread.
+        png = await asyncio.to_thread(resized_image_bytes, data, width, height)
+        pixmap = QPixmap()
+        if not pixmap.loadFromData(png):
+            raise ValueError("Unable to load resized image")
+        if cached_path is not None:
+            save_cached_image(cached_path, png)
+        return pixmap
     except Exception as e:
-        logging.error(f"Error fetching image from {url}: {e}")
+        logging.error("Error fetching image from %s: %s", url, e)
         return load_default_image(width, height)
 
 def load_default_image(width, height):
