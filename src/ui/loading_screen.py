@@ -17,8 +17,20 @@ from PyQt5.QtWidgets import QVBoxLayout, QLabel, QProgressBar, QWidget, QMainWin
 from PyQt5.QtCore import Qt, pyqtSignal, QPropertyAnimation, QThread
 import asyncio
 from api import fetchers
+from api.refresh import valid_quote
 
 logging.basicConfig(level=logging.INFO)
+
+
+def _load_in_worker(coroutine):
+    """Run one async loader on its worker thread and always release its loop."""
+    loop = asyncio.new_event_loop()
+    try:
+        asyncio.set_event_loop(loop)
+        return loop.run_until_complete(coroutine)
+    finally:
+        asyncio.set_event_loop(None)
+        loop.close()
 
 
 class RSSFeedLoader(QThread):
@@ -26,22 +38,17 @@ class RSSFeedLoader(QThread):
     data_loaded_signal = pyqtSignal(dict)
 
     def run(self):
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        feeds_data = loop.run_until_complete(fetchers.initialize_feeds())  # Load structured data (category, URL, feed content)
-        total_feeds = sum(len(feeds) for feeds in feeds_data.values())
-        progress = 0
-
-        for category, feeds in feeds_data.items():
-            for feed_info in feeds:
-                progress += 1
-                feed_url = feed_info['url']
-                message = f"Loaded feed {progress} of {total_feeds} from category: {category}"
-                self.progress_signal.emit(int((progress / total_feeds) * 50), message)
-        
-        loop.close()
-
-        self.data_loaded_signal.emit(feeds_data)
+        feeds_data = {}
+        try:
+            result = _load_in_worker(fetchers.initialize_feeds())
+            if not isinstance(result, dict):
+                raise ValueError("Invalid RSS startup result")
+            feeds_data = result
+        except Exception:
+            logging.exception("Initial RSS load failed; continuing without headlines")
+        finally:
+            self.progress_signal.emit(50, "Initial RSS load complete")
+            self.data_loaded_signal.emit(feeds_data)
 
 
 class StockDataLoader(QThread):
@@ -49,29 +56,23 @@ class StockDataLoader(QThread):
     stock_data_signal = pyqtSignal(dict)
 
     def run(self):
-        stock_data = {}
-        total_stocks = len(fetchers.STOCKS)
-
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-
-        for i, symbol in enumerate(fetchers.STOCKS):
-            try:
-                price = loop.run_until_complete(fetchers.fetch_stock_price(symbol))
-                stock_data[symbol] = price
-            except Exception as e:
-                logging.error(f"Error fetching stock price for {symbol}: {e}")
-                stock_data[symbol] = "Error"
-
-            progress = 50 + ((i + 1) / total_stocks) * 50
-            self.progress_signal.emit(int(progress), f"Loaded stock price for {symbol}")
-
-        loop.close()
-        self.stock_data_signal.emit(stock_data)
+        symbols = list(fetchers.STOCKS)
+        stock_data = dict.fromkeys(symbols)
+        try:
+            result = _load_in_worker(fetchers.refresh_stock_quotes(symbols))
+            if not isinstance(result, dict):
+                raise ValueError("Invalid market startup result")
+            stock_data.update({symbol: result[symbol] for symbol in symbols
+                               if symbol in result and valid_quote(result[symbol])})
+        except Exception:
+            logging.exception("Initial market load failed; continuing with unavailable quotes")
+        finally:
+            self.progress_signal.emit(100, "Initial market load complete")
+            self.stock_data_signal.emit(stock_data)
 
 
 class LoadingScreen(QMainWindow):
-    progress_signal = pyqtSignal(float, str)
+    progress_signal = pyqtSignal(int, str)
 
     def __init__(self, on_complete):
         super().__init__()
@@ -139,7 +140,7 @@ class LoadingScreen(QMainWindow):
         self.start_loading_data()
 
     def update_progress(self, progress, message=""):
-        capped_progress = min(progress, 100)
+        capped_progress = max(self.progress_bar.value(), min(100, max(0, int(progress))))
         logging.info(f"Progress: {capped_progress}% - Message: {message}")
         self.progress_bar.setValue(capped_progress)
         self.status_label.setText(message)
@@ -167,7 +168,7 @@ class LoadingScreen(QMainWindow):
     def check_if_complete(self):
         if self.rss_feeds is not None and self.stock_data is not None:
             logging.info("All data loaded, proceeding to close the loading screen.")
-            self.progress_signal.emit(100, "All data loaded")
+            self.progress_signal.emit(100, "Initial data loading complete")
             self.fade_out_and_close()
 
     def fade_out_and_close(self):
