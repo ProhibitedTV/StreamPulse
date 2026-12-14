@@ -105,6 +105,38 @@ class QwenContractTests(unittest.TestCase):
             init.assert_not_called()
             self.assertFalse(tts_engine.tts_is_speaking())
 
+    def test_system_init_failure_recovers_after_cooldown(self):
+        engine = MagicMock()
+        with patch.dict(os.environ, {"STREAMPULSE_TTS_BACKEND": "system"}), \
+             patch.object(tts_engine, "monotonic", side_effect=[100, 110, 130]), \
+             patch.object(tts_engine.pyttsx3, "init", side_effect=[RuntimeError("device offline"), engine]) as init:
+            for text in ("Initial failure", "During cooldown", "Recovered", "Next story", None):
+                tts_engine.tts_queue.put(text)
+            tts_engine.process_tts_queue()
+            self.assertEqual(init.call_count, 2)
+            self.assertEqual([call.args[0] for call in engine.say.call_args_list],
+                             ["Recovered", "Next story"])
+            self.assertEqual(engine.runAndWait.call_count, 2)
+            engine.stop.assert_called_once()
+            self.assertFalse(tts_engine.tts_is_speaking())
+
+    def test_system_playback_failure_releases_engine_without_replay(self):
+        broken, recovered = MagicMock(), MagicMock()
+        broken.runAndWait.side_effect = RuntimeError("device lost")
+        broken.stop.side_effect = RuntimeError("cleanup failed")
+        with patch.dict(os.environ, {"STREAMPULSE_TTS_BACKEND": "system"}), \
+             patch.object(tts_engine, "monotonic", side_effect=[100, 110, 130]), \
+             patch.object(tts_engine.pyttsx3, "init", side_effect=[broken, recovered]) as init:
+            for text in ("Partial playback", "During cooldown", "Recovered", None):
+                tts_engine.tts_queue.put(text)
+            tts_engine.process_tts_queue()
+            self.assertEqual(init.call_count, 2)
+            broken.say.assert_called_once_with("Partial playback")
+            broken.stop.assert_called_once()
+            recovered.say.assert_called_once_with("Recovered")
+            recovered.stop.assert_called_once()
+            self.assertFalse(tts_engine.tts_is_speaking())
+
     def test_playback_error_never_repeats_utterance(self):
         with patch.dict(os.environ, {"STREAMPULSE_TTS_BACKEND": "qwen",
                                      "STREAMPULSE_QWEN_FALLBACK": "1"}), \
