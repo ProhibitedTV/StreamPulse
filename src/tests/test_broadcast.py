@@ -73,6 +73,34 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual((result[0]["title"], result[0]["description"], result[0]["source"]),
                          ("A", "Summary", "Example News"))
 
+    def test_sources_interleave_and_remain_bounded(self):
+        feeds = []
+        for source in ("Alpha", "Beta", "Gamma"):
+            feeds.append({"url": "https://example.test/" + source,
+                          "retained": source == "Beta",
+                          "feed": {"feed": {"title": source}, "entries": [
+                              {"id": f"{source}-{i}", "title": f"{source} story {i}"}
+                              for i in range(40)]}})
+        feeds[1]["feed"]["entries"].insert(0, {"id": "Alpha-0", "title": "Duplicate"})
+        stories = story_display.collect_stories(feeds)
+        self.assertEqual(len(stories), 3 * story_display.MAX_STORIES_PER_FEED)
+        self.assertEqual([item["source"] for item in stories[:6]],
+                         ["Alpha", "Beta", "Gamma", "Alpha", "Beta", "Gamma"])
+        self.assertTrue(stories[1]["retained"])
+        self.assertEqual(len({item["id"] for item in stories}), len(stories))
+        self.assertNotIn("Duplicate", [item["title"] for item in stories])
+
+    def test_feed_catalog_keeps_six_categories_and_unique_http_urls(self):
+        from urllib.parse import urlsplit
+        config = json.loads((Path(gui.__file__).parent / "rss_feeds.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(config), ["General", "Financial", "Video Games",
+                                        "Science & Tech", "Health & Environment", "Entertainment"])
+        urls = [url for feeds in config.values() for url in feeds]
+        self.assertGreaterEqual(len(urls), 82)
+        self.assertEqual(len(urls), len(set(urls)))
+        self.assertTrue(all(urlsplit(url).scheme in ("https", "http") and
+                            urlsplit(url).hostname for url in urls))
+
     def test_ticker_does_not_grow(self):
         ticker = StockTicker({})
         before = ticker.ticker_text
