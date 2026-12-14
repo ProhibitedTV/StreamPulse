@@ -3,7 +3,7 @@ import asyncio
 import io
 from pathlib import Path
 from PIL import Image
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +11,7 @@ from unittest.mock import patch
 from PyQt5.QtWidgets import QApplication
 from api import fetchers
 from ui.stock_ticker import create_stock_ticker_widget
+from ui.loading_screen import RSSFeedLoader, StockDataLoader
 
 
 class RuntimeSmoke(unittest.TestCase):
@@ -101,6 +102,43 @@ class RuntimeSmoke(unittest.TestCase):
             path = fetchers.cache_image_path("fixture", 10, 10)
             fetchers.save_cached_image(path, b"fixture")
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_rss_startup_failure_still_signals_completion(self):
+        loader = RSSFeedLoader()
+        results = []
+        loader.data_loaded_signal.connect(results.append)
+        with patch.object(fetchers, "initialize_feeds", AsyncMock(side_effect=RuntimeError("offline"))):
+            loader.run()
+        self.assertEqual(results, [{}])
+
+    def test_rss_startup_invalid_result_signals_empty_data(self):
+        loader = RSSFeedLoader()
+        results = []
+        loader.data_loaded_signal.connect(results.append)
+        with patch.object(fetchers, "initialize_feeds", AsyncMock(return_value=None)):
+            loader.run()
+        self.assertEqual(results, [{}])
+
+    def test_stock_startup_uses_bounded_batch_and_normalizes_missing_quotes(self):
+        loader = StockDataLoader()
+        results = []
+        loader.stock_data_signal.connect(results.append)
+        with patch.object(fetchers, "STOCKS", ["A", "B", "C", "D"]), \
+             patch.object(fetchers, "refresh_stock_quotes", AsyncMock(return_value={
+                 "A": "123.45", "B": {"error": "offline"}, "C": "nan", "EXTRA": "999"
+             })) as refresh:
+            loader.run()
+        refresh.assert_awaited_once_with(["A", "B", "C", "D"])
+        self.assertEqual(results, [{"A": "123.45", "B": None, "C": None, "D": None}])
+
+    def test_stock_startup_failure_preserves_unavailable_symbols(self):
+        loader = StockDataLoader()
+        results = []
+        loader.stock_data_signal.connect(results.append)
+        with patch.object(fetchers, "STOCKS", ["A", "B"]), \
+             patch.object(fetchers, "refresh_stock_quotes", AsyncMock(side_effect=RuntimeError("offline"))):
+            loader.run()
+        self.assertEqual(results, [{"A": None, "B": None}])
 
     def test_stock_ticker_instantiates(self):
         widget = create_stock_ticker_widget({"AAPL": "123.45"})
