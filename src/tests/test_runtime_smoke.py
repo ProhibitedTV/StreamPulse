@@ -1,4 +1,9 @@
 import os
+import asyncio
+import io
+from pathlib import Path
+from PIL import Image
+from unittest.mock import MagicMock
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -32,6 +37,70 @@ class RuntimeSmoke(unittest.TestCase):
                 first = fetchers.cache_image_path("https://example.test/image.png")
                 self.assertEqual(first, fetchers.cache_image_path("https://example.test/image.png"))
                 self.assertTrue(os.path.isdir(os.path.dirname(first)))
+
+    def test_cache_eviction_preserves_recent_and_unrelated_files(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(fetchers, "CACHE_DIR", directory), \
+             patch.object(fetchers, "MAX_CACHE_ENTRIES", 2), \
+             patch.object(fetchers, "MAX_CACHE_BYTES", 8):
+            paths = [Path(fetchers.cache_image_path(str(i), 10, 10)) for i in range(3)]
+            for index, path in enumerate(paths):
+                path.write_bytes(b"12345")
+                os.utime(path, (100 + index, 100 + index))
+            unrelated = Path(directory) / "keep.png"
+            unrelated.write_bytes(b"not managed")
+            fetchers.prune_image_cache()
+            self.assertFalse(paths[0].exists())
+            self.assertFalse(paths[1].exists())
+            self.assertTrue(paths[2].exists())
+            self.assertTrue(unrelated.exists())
+
+    def test_cache_entry_limit_independent_of_byte_limit(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(fetchers, "CACHE_DIR", directory), \
+             patch.object(fetchers, "MAX_CACHE_ENTRIES", 1):
+            first = Path(fetchers.cache_image_path("same", 10, 10))
+            second = Path(fetchers.cache_image_path("same", 20, 20))
+            self.assertNotEqual(first, second)
+            first.write_bytes(b"1")
+            second.write_bytes(b"2")
+            os.utime(first, (100, 100))
+            os.utime(second, (200, 200))
+            fetchers.prune_image_cache()
+            self.assertFalse(first.exists())
+            self.assertTrue(second.exists())
+
+    def test_image_download_enforces_actual_size(self):
+        async def chunks(_):
+            yield b"123"
+            yield b"456"
+        response = MagicMock()
+        response.headers = {"Content-Length": "2"}
+        response.content.iter_chunked = chunks
+        with self.assertRaisesRegex(ValueError, "download limit"):
+            asyncio.run(fetchers.read_image_body(response, 5))
+        response.headers = {}
+        with self.assertRaises(ValueError):
+            asyncio.run(fetchers.read_image_body(response, 5))
+        self.assertEqual(asyncio.run(fetchers.read_image_body(response, 6)), b"123456")
+
+    def test_image_pixel_limit_before_resize(self):
+        buffer = io.BytesIO()
+        Image.new("RGB", (11, 10)).save(buffer, format="PNG")
+        with patch.object(fetchers, "MAX_IMAGE_PIXELS", 100):
+            with self.assertRaisesRegex(ValueError, "pixel limit"):
+                fetchers.resized_image_bytes(buffer.getvalue(), 2, 2)
+        result = fetchers.resized_image_bytes(buffer.getvalue(), 2, 2)
+        with Image.open(io.BytesIO(result)) as image:
+            self.assertEqual(image.size, (2, 2))
+
+    def test_failed_cache_write_cleans_temporary_file(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(fetchers, "CACHE_DIR", directory), \
+             patch.object(fetchers.os, "replace", side_effect=PermissionError("read only")):
+            path = fetchers.cache_image_path("fixture", 10, 10)
+            fetchers.save_cached_image(path, b"fixture")
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_stock_ticker_instantiates(self):
         widget = create_stock_ticker_widget({"AAPL": "123.45"})

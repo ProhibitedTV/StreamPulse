@@ -110,7 +110,7 @@ For those who prefer running StreamPulse directly on their machine, follow these
 
 ## Running the Application
 
-The setup scripts create a virtual environment and launch the app from the repository directory. The dependency list contains direct runtime requirements with compatible version ranges; it is not an exact lockfile. Optionally set `ALPHA_VANTAGE_API_KEY` in the environment for stock quotes. Without it, the app uses Yahoo Finance. Set `STREAMPULSE_CACHE_DIR` to override the image cache directory.
+The setup scripts create a virtual environment and launch the app from the repository directory. The dependency list contains direct runtime requirements with compatible version ranges; it is not an exact lockfile. Optionally set `ALPHA_VANTAGE_API_KEY` in the environment for stock quotes. Without it, the app uses Yahoo Finance. Set `STREAMPULSE_CACHE_DIR` to override the image cache directory. The managed PNG cache targets at most 512 entries and 128 MiB, evicting least recently used entries on image access. Image downloads are limited to 5 MiB by default and decoded source images to 16 million pixels; invalid images use the default artwork. Cache write failures do not prevent displaying successfully downloaded images.
 
 Once set up (either with Docker or Python), the application will automatically start fetching and displaying news, stock prices, and stats. To customize which feeds are displayed, simply edit the configuration files in the `src/ui` folder.
 
@@ -189,3 +189,7 @@ StreamPulse is open-source software, licensed under the MIT License. This means 
 ## Continuous operation
 
 RSS feeds refresh every five minutes and market snapshots every fifteen minutes by default. Set `STREAMPULSE_RSS_REFRESH_SECONDS` or `STREAMPULSE_MARKET_REFRESH_SECONDS` to change these intervals (30–86400 seconds). Set `STREAMPULSE_AUTO_REFRESH=0` to disable automatic refresh. Failed RSS sources retain their last received headlines, labeled as retained when cards rotate. Unavailable market quotes show N/A and may be delayed. New headlines are prioritized at the next card rotation.
+
+### Featured headline lower third
+
+The news desk features an attributed headline during AI analysis and narration, and updates the featured category during ordinary card rotation when narration is idle. The lower third labels stories as recently published only when a timezone-aware source timestamp is within the previous hour; this does not establish breaking-news significance. Retained feed content is explicitly marked. Set `STREAMPULSE_REDUCED_MOTION=1` to disable the short fade transition. The existing `STREAMPULSE_BRAND` variable sets the channel title.

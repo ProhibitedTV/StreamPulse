@@ -2,6 +2,8 @@ import asyncio
 import os
 import unittest
 from pathlib import Path
+from datetime import datetime, timezone
+from ui.lower_third import LowerThird, headline_status
 from unittest.mock import AsyncMock, patch
 from PyQt5.QtWidgets import QApplication, QWidget, QLabel
 from ui import gui, story_display
@@ -12,6 +14,51 @@ class BroadcastTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+
+    def test_headline_status_and_attribution(self):
+        now = datetime(2026, 12, 10, 20, 0, tzinfo=timezone.utc)
+        story = {"title": "<b>Fixture headline</b>", "source": "Fixture publisher",
+                 "published": "2026-12-10T19:45:00Z"}
+        self.assertEqual(headline_status(story, now), "RECENTLY PUBLISHED")
+        self.assertEqual(headline_status(dict(story, retained=True), now), "RETAINED FEED")
+        self.assertEqual(headline_status(dict(story, published="2026-12-10T21:00:00Z"), now),
+                         "FEATURED HEADLINE")
+        self.assertEqual(headline_status(dict(story, published="2026-12-10T19:45:00"), now),
+                         "FEATURED HEADLINE")
+        bar = LowerThird(animate=False)
+        bar.resize(1800, 86)
+        bar.set_story(story, "General", now)
+        self.assertEqual(bar.status.text(), "RECENTLY PUBLISHED")
+        self.assertIn("Fixture publisher", bar.metadata.toolTip())
+        self.assertEqual(bar.headline.toolTip(), "Fixture headline")
+        bar.set_story(None)
+        self.assertEqual(bar.status.text(), "NEWS DESK")
+        bar.close()
+
+    def test_pinned_headline_freshness_expires_without_rotation(self):
+        story = {"title": "Pinned fixture", "source": "Fixture publisher",
+                 "published": "2026-12-10T19:00:00Z"}
+        boundary = datetime(2026, 12, 10, 20, 0, tzinfo=timezone.utc)
+        expired = datetime(2026, 12, 10, 20, 0, 1, tzinfo=timezone.utc)
+        bar = LowerThird(animate=False)
+        try:
+            bar.set_story(story, "General", boundary)
+            self.assertEqual(bar.status.text(), "RECENTLY PUBLISHED")
+            with patch("ui.lower_third.datetime", wraps=datetime) as clock:
+                clock.now.return_value = expired
+                self.assertTrue(bar._freshness_timer.isActive())
+                bar._freshness_timer.timeout.emit()
+                self.assertEqual(bar.status.text(), "FEATURED HEADLINE")
+                self.assertEqual(bar.headline.toolTip(), "Pinned fixture")
+                self.assertIn("Fixture publisher", bar.metadata.toolTip())
+                bar.set_story(dict(story, retained=True), "General")
+                bar._freshness_timer.timeout.emit()
+                self.assertEqual(bar.status.text(), "RETAINED FEED")
+                bar.set_story(None)
+                bar._freshness_timer.timeout.emit()
+                self.assertEqual(bar.status.text(), "NEWS DESK")
+        finally:
+            bar.close()
 
     def test_source_and_dedup(self):
         entries = [{"title": "<b>A</b>", "link": "https://example.test/a", "summary": "<p>Summary</p>"},
@@ -49,6 +96,7 @@ class BroadcastTests(unittest.TestCase):
                 window.show()
                 self.app.processEvents()
                 self.assertEqual(window.news_grid_layout.count(), 6)
+                self.assertIn("General: sample headline 1", window.lower_third.headline.toolTip())
                 old, stories, progress = window.story_widgets["General"]
                 window.progress_timers["General"].timeout.emit()
                 self.assertIsInstance(progress.value(), int)
@@ -67,6 +115,7 @@ class BroadcastTests(unittest.TestCase):
                 card, stories, progress = window.story_widgets["General"]
                 await window.update_story_card("General", card, stories, progress)
                 self.assertEqual(window.story_widgets["General"][1][0]["title"], "New headline")
+                self.assertEqual(window.lower_third.headline.toolTip(), "New headline")
                 with patch.object(gui.fetchers, "refresh_stock_quotes",
                                   AsyncMock(return_value={"AAPL": "130.00", "BAD": None})):
                     await window.refresh_market()
