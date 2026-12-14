@@ -49,6 +49,7 @@ from api.sentiment import analyze_text, processed_story_ids
 from api.tts_engine import tts_is_speaking
 from ui.stock_ticker import create_stock_ticker_widget, StockTicker, format_stock_data
 from api import fetchers
+from api.broadcast_health import BroadcastHealth, utc_now
 from api.refresh import merge_feeds, health, interval, valid_quote, AnalysisBackoff
 from ui.stats_widgets import create_global_stats_widget, create_world_clock_widget
 
@@ -156,7 +157,26 @@ class MainWindow(QMainWindow):
         self._closing = False
         self._tasks = set()
         self._update_feed_status()
+        health_path = os.getenv("STREAMPULSE_HEALTH_FILE", "").strip()
+        self._health = BroadcastHealth(health_path) if health_path else None
+        self._health_timer = QTimer(self)
+        if self._health is not None:
+            self._health_timer.timeout.connect(self._publish_health)
+            self._health_timer.start(10000)
+            self._publish_health()
         self._schedule(self._initialize_news())
+
+    def _publish_health(self, state="running"):
+        if self._health is None:
+            return
+        available = sum(valid_quote(value) for value in self.stock_data.values())
+        self._health.publish(
+            rss=health(self.feeds_data),
+            quotes=(available, len(self.stock_data) - available),
+            cards=len(self.story_widgets), ai_active=self._analysis_active,
+            speech_busy=tts_is_speaking(), auto_refresh=self._auto_refresh,
+            state=state,
+        )
 
     def _schedule(self, coroutine):
         task = asyncio.ensure_future(coroutine)
@@ -218,6 +238,8 @@ class MainWindow(QMainWindow):
                     if (item.get('link') or item.get('id') or item.get('title')) == (self._featured_story.get('link') or self._featured_story.get('id') or self._featured_story.get('title')):
                         self._feature(item, self._featured_category)
                         break
+            if self._health is not None:
+                self._health.news_completed_at = utc_now()
 
     async def refresh_market(self):
         quotes = await fetchers.refresh_stock_quotes(list(self.stock_data) or fetchers.STOCKS)
@@ -228,9 +250,13 @@ class MainWindow(QMainWindow):
         ticker = self.stock_ticker.findChild(StockTicker)
         if ticker is not None:
             ticker.set_ticker_text(format_stock_data(self.stock_data))
+        if self._health is not None:
+            self._health.market_completed_at = utc_now()
 
     def closeEvent(self, event):
         self._closing = True
+        self._health_timer.stop()
+        self._publish_health(state="stopped")
         for task in list(self._tasks):
             task.cancel()
         for timer in self.progress_timers.values():
@@ -349,7 +375,18 @@ class MainWindow(QMainWindow):
                     f"Title: {title}. Description: {description}",
                     root=self, label=self.sentiment_label, story_id=story_id,
                 )
+                if self._health is not None:
+                    self._health.ai_last_result = (
+                        "error" if result == "error" else
+                        "already_processed" if result == "already_processed" else
+                        "success" if result else "no_result")
+                    self._health.ai_completed_at = utc_now()
                 return title, result
+            except Exception:
+                if self._health is not None:
+                    self._health.ai_last_result = "error"
+                    self._health.ai_completed_at = utc_now()
+                raise
             finally:
                 self._analysis_active = False
         return None, None
