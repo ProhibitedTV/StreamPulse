@@ -27,12 +27,16 @@ def source_name(feed, url):
         return "Unknown source"
 
 
+MAX_STORIES_PER_FEED = 25
+
+
 def collect_stories(feeds):
-    """Preserve source attribution and deduplicate within a category."""
-    stories, seen = [], set()
+    """Interleave source queues; preserve attribution and deduplicate per category."""
+    queues, seen = [], set()
     for item in feeds:
         feed = item.get("feed", {})
         source = source_name(feed, item.get("url", ""))
+        queue = []
         for entry in feed.get("entries", []):
             title = plain(entry.get("title"))
             if not title:
@@ -45,9 +49,13 @@ def collect_stories(feeds):
             story.update(title=title, description=plain(entry.get("description") or entry.get("summary")),
                          source=source, published=plain(entry.get("published") or entry.get("updated")),
                          retained=bool(item.get("retained")))
-            stories.append(story)
-    return stories
-
+            queue.append(story)
+            if len(queue) >= MAX_STORIES_PER_FEED:
+                break
+        if queue:
+            queues.append(queue)
+    return [queue[index] for index in range(MAX_STORIES_PER_FEED)
+            for queue in queues if index < len(queue)]
 
 def clear_widgets(frame):
     layout = frame.layout()
