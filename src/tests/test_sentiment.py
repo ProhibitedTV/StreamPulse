@@ -1,4 +1,5 @@
 import asyncio
+import json
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -8,7 +9,10 @@ from api import sentiment
 def mock_http(payload=None, error=None):
     response = MagicMock()
     response.raise_for_status.side_effect = error
-    response.json = AsyncMock(return_value=payload)
+    async def chunks(_chunk_size):
+        yield json.dumps(payload).encode("utf-8")
+
+    response.content.iter_chunked.side_effect = chunks
     context = MagicMock()
     context.__aenter__ = AsyncMock(return_value=response)
     context.__aexit__ = AsyncMock(return_value=False)
@@ -79,6 +83,84 @@ class TestSentimentAnalysis(unittest.IsolatedAsyncioTestCase):
         with patch.object(sentiment, "MAX_ANALYSIS_CHARS", 7):
             with self.assertRaisesRegex(ValueError, "analysis limit"):
                 await sentiment._read_result(response, True)
+
+    async def test_body_limit_stops_before_parsing_or_reading_more(self):
+        response = MagicMock()
+
+        async def chunks(_chunk_size):
+            yield b"1234"
+            yield b"5678"
+            self.fail("Oversized response should stop reading")
+
+        response.content.iter_chunked.side_effect = chunks
+        with patch.object(sentiment, "MAX_OLLAMA_BODY_BYTES", 7), \
+             patch.object(sentiment, "_json_object") as parse:
+            with self.assertRaisesRegex(ValueError, "body limit"):
+                await sentiment._read_result(response, False)
+            parse.assert_not_called()
+
+    async def test_metadata_only_stream_counts_towards_body_limit(self):
+        response = MagicMock()
+
+        async def chunks():
+            yield b'{"response":"","done":false}\n'
+            yield b'{"response":"","done":false}\n'
+            self.fail("Oversized stream should stop reading")
+
+        response.content = chunks()
+        with patch.object(sentiment, "MAX_OLLAMA_BODY_BYTES", 40):
+            with self.assertRaisesRegex(ValueError, "body limit"):
+                await sentiment._read_result(response, True)
+
+    async def test_exact_body_limit_accepts_valid_unicode_json(self):
+        response = MagicMock()
+        raw = json.dumps({"response": "caf\u00e9"}, ensure_ascii=False).encode("utf-8")
+
+        async def chunks(_chunk_size):
+            yield raw[:9]
+            yield raw[9:]
+
+        response.content.iter_chunked.side_effect = chunks
+        with patch.object(sentiment, "MAX_OLLAMA_BODY_BYTES", len(raw)):
+            self.assertEqual(await sentiment._read_result(response, False), "caf\u00e9")
+
+    async def test_non_object_response_is_rejected(self):
+        response = MagicMock()
+
+        async def chunks(_chunk_size):
+            yield b'["invalid"]'
+
+        response.content.iter_chunked.side_effect = chunks
+        with self.assertRaisesRegex(ValueError, "JSON object"):
+            await sentiment._read_result(response, False)
+
+    async def test_model_discovery_body_limit(self):
+        client, _ = mock_http({"models": [], "extra": "x" * 100})
+        with patch.object(sentiment, "MAX_OLLAMA_BODY_BYTES", 64), \
+             patch.object(sentiment.aiohttp, "ClientSession", return_value=client):
+            self.assertEqual(await sentiment.list_models(), "error")
+
+    async def test_body_limit_failure_is_retryable_and_silent(self):
+        client, _ = mock_http({"response": "Neutral.", "extra": "x" * 100})
+        with patch.object(sentiment, "MAX_OLLAMA_BODY_BYTES", 64), \
+             patch.object(sentiment, "list_models", AsyncMock(return_value=["local"])), \
+             patch.object(sentiment.aiohttp, "ClientSession", return_value=client), \
+             patch.object(sentiment, "update_ui"), \
+             patch.object(sentiment, "add_to_tts_queue", AsyncMock()) as speak:
+            self.assertEqual(await sentiment.analyze_text("News", self.root, self.label, "id"), "error")
+            self.assertNotIn("id", sentiment.processed_story_ids)
+            self.assertNotIn("id", sentiment._inflight)
+            speak.assert_not_awaited()
+
+    async def test_stream_requires_boolean_completion(self):
+        response = MagicMock()
+
+        async def chunks():
+            yield b'{"response":"Partial","done":"false"}\n'
+
+        response.content = chunks()
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            await sentiment._read_result(response, True)
 
     async def test_list_models(self):
         client, session = mock_http({"models": [{"name": "local:latest"}, {}]})

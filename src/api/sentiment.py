@@ -12,6 +12,8 @@ from api.tts_engine import add_to_tts_queue
 
 MAX_PROCESSED_STORIES = 10000
 MAX_ANALYSIS_CHARS = 16000
+MAX_OLLAMA_BODY_BYTES = 1024 * 1024
+OLLAMA_READ_CHUNK_BYTES = 64 * 1024
 
 
 class RecentStoryHistory:
@@ -62,13 +64,30 @@ def _base_url():
     return os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 
 
+def _json_object(raw):
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid Ollama JSON object")
+    return payload
+
+
+async def _read_json_object(response):
+    """Bound the actual decompressed body before parsing JSON."""
+    body = bytearray()
+    async for chunk in response.content.iter_chunked(OLLAMA_READ_CHUNK_BYTES):
+        if len(body) + len(chunk) > MAX_OLLAMA_BODY_BYTES:
+            raise ValueError("Ollama response exceeds body limit")
+        body.extend(chunk)
+    return _json_object(body)
+
+
 async def list_models():
     """Return model names, or 'error' if the service is unavailable."""
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
             async with session.get(f"{_base_url()}/api/tags") as response:
                 response.raise_for_status()
-                payload = await response.json()
+                payload = await _read_json_object(response)
                 return [m["name"] for m in payload.get("models", [])
                         if isinstance(m, dict) and isinstance(m.get("name"), str) and m["name"]]
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, AttributeError, TypeError):
@@ -78,7 +97,7 @@ async def list_models():
 
 async def _read_result(response, stream):
     if not stream:
-        payload = await response.json()
+        payload = await _read_json_object(response)
         if payload.get("error"):
             raise ValueError("Ollama returned an error")
         result = payload.get("response")
@@ -86,10 +105,14 @@ async def _read_result(response, stream):
         pieces = []
         done = False
         size = 0
+        body_size = 0
         async for line in response.content:
+            body_size += len(line)
+            if body_size > MAX_OLLAMA_BODY_BYTES:
+                raise ValueError("Ollama response exceeds body limit")
             if not line.strip():
                 continue
-            payload = json.loads(line)
+            payload = _json_object(line)
             if payload.get("error"):
                 raise ValueError("Ollama returned an error")
             piece = payload.get("response", "")
@@ -100,7 +123,7 @@ async def _read_result(response, stream):
                 raise ValueError("Ollama response exceeds analysis limit")
             if piece:
                 pieces.append(piece)
-            if payload.get("done"):
+            if payload.get("done") is True:
                 done = True
                 break
         if not done:
