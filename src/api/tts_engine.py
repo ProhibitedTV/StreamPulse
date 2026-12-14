@@ -13,6 +13,7 @@ _lock = threading.Lock()
 _worker = None
 _stopping = False
 QWEN_RETRY_SECONDS = 30
+SYSTEM_RETRY_SECONDS = 30
 
 
 def tts_is_speaking():
@@ -23,20 +24,37 @@ def tts_is_speaking():
 def process_tts_queue():
     backend = os.getenv("STREAMPULSE_TTS_BACKEND", "system").lower()
     engine = None
-    attempted_system = False
+    system_retry_at = None
     qwen_retry_at = None
 
-    def speak_system(text):
-        nonlocal engine, attempted_system
-        if not attempted_system:
-            attempted_system = True
-            try:
-                engine = pyttsx3.init()
-            except Exception:
-                logging.exception("System speech unavailable")
+    def release_system():
+        nonlocal engine
         if engine is not None:
+            try:
+                engine.stop()
+            except Exception:
+                logging.exception("TTS cleanup failed")
+            finally:
+                engine = None
+
+    def speak_system(text):
+        nonlocal engine, system_retry_at
+        if system_retry_at is not None and monotonic() < system_retry_at:
+            return
+        try:
+            if engine is None:
+                engine = pyttsx3.init()
+                if system_retry_at is not None:
+                    logging.info("System speech recovered")
+                system_retry_at = None
             engine.say(text)
             engine.runAndWait()
+        except Exception:
+            system_retry_at = monotonic() + SYSTEM_RETRY_SECONDS
+            logging.exception("System speech failed; retry after %s seconds",
+                              SYSTEM_RETRY_SECONDS)
+            # A failed playback may have spoken part of the story. Never replay it.
+            release_system()
 
     try:
         while True:
@@ -74,11 +92,7 @@ def process_tts_queue():
             finally:
                 tts_queue.task_done()
     finally:
-        if engine is not None:
-            try:
-                engine.stop()
-            except Exception:
-                logging.exception("TTS cleanup failed")
+        release_system()
 
 
 def _start_locked():
